@@ -37,11 +37,13 @@
 // baselines in the checkpoint, so a full read could double charge history.
 //
 // SINGLE-TRANSACTION OBSERVATION: events, activity records, and turn contexts
-// from one source observation land in ONE transaction per source, alongside the
-// source checkpoint (for append-only sources; for aggregate snapshots the
-// checkpoint lands on the final snapshot). A crashed or collided cell re-reads
-// the whole source. This transaction boundary is the unit of consistency: an
-// observer cannot see one part of an observation without the others.
+// from one source observation land in ONE transaction, alongside the source
+// checkpoint (for append-only sources; for aggregate snapshots the checkpoint
+// lands on the final snapshot). A store with ApplyBatches commits many
+// append-only sources in one transaction, each in its own savepoint. A crashed
+// or collided cell re-reads the whole source. This transaction boundary is the
+// unit of consistency: an observer cannot see one part of an observation
+// without the others.
 //
 // ACTIVITY and TURN CONTEXT: The collector records which tool was called
 // (activity_events) and which subagent/skill/MCP tool/server/plugin each turn
@@ -228,13 +230,12 @@ func (s CycleStats) AllFailed() bool {
 // with CycleStats.Canceled set, and the counts in those stats cover only the
 // work done so far. Nothing is lost by the truncation — checkpoints ride the
 // event transactions — but the stats must be reported as partial.
-func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.DiscoverConfig, opts ...Option) (CycleStats, error) {
+func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.DiscoverConfig, opts ...Option) (stats CycleStats, _ error) {
 	var o cycleOptions
 	for _, fn := range opts {
 		fn(&o)
 	}
 
-	var stats CycleStats
 	if err := ctx.Err(); err != nil {
 		stats.Canceled = true
 		return stats, err
@@ -295,6 +296,12 @@ func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.Di
 		}
 	}
 
+	var group *batchGroup
+	if g, ok := st.(batchStore); ok {
+		group = &batchGroup{store: g}
+		// Every return path, also cancellation, stores the sources already read.
+		defer group.flush(ctx, &stats)
+	}
 	for _, ad := range reg.All() {
 		if err := ctx.Err(); err != nil {
 			stats.Canceled = true
@@ -314,6 +321,11 @@ func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.Di
 				return stats, err
 			}
 			stats.Sources++
+			// A pending checkpoint of this source must be visible to its next read.
+			if group != nil && group.holds(src) {
+				group.flush(ctx, &stats)
+			}
+			// After the flush, which can report errors of earlier sources.
 			errsBefore := len(stats.Errors)
 			progressed := false
 
@@ -343,6 +355,28 @@ func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.Di
 			evCp := obs.Checkpoint
 			if len(obs.Snapshots) > 0 {
 				evCp = nil
+			}
+
+			failed := len(stats.Errors) > errsBefore
+			// A source without snapshots joins the group: one commit, and so
+			// one disk sync, for many sources. Nothing holds the write lock
+			// while the next source is parsed.
+			if group != nil && len(obs.Snapshots) == 0 && !(o.reconcileClaude && ad.ID() == model.ToolClaudeCode) {
+				// A canceled read can be partial. The flush ignores cancellation,
+				// so drop this source here; the next pass reads it again.
+				if err := ctx.Err(); err != nil {
+					stats.Canceled = true
+					if failed {
+						stats.SourcesFailed++
+					}
+					return stats, err
+				}
+				group.add(ctx, &stats, ad.ID(), src.Path, obs, stampObservation(obs, observedAt, evCp, o.pricer), failed)
+				continue
+			}
+			if group != nil {
+				group.flush(ctx, &stats)
+				errsBefore = len(stats.Errors) // Not errors of this source.
 			}
 
 			// ApplyBatch commits per-row: a non-nil error may accompany a
@@ -390,7 +424,7 @@ func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.Di
 				progressed = true
 			}
 
-			if len(stats.Errors) > errsBefore && !progressed {
+			if (failed || len(stats.Errors) > errsBefore) && !progressed {
 				stats.SourcesFailed++
 			}
 		}
@@ -452,6 +486,15 @@ func storeObservation(ctx context.Context, apply func(context.Context, store.Obs
 	if len(events) == 0 && len(activity) == 0 && len(contexts) == 0 && len(obs.CodeChanges) == 0 && cp == nil {
 		return store.Applied{}, nil
 	}
+	return apply(ctx, stampObservation(obs, observedAt, cp, p))
+}
+
+func emptyBatch(b store.ObservationBatch) bool {
+	return len(b.Events) == 0 && len(b.Activity) == 0 && len(b.TurnContexts) == 0 && len(b.CodeChanges) == 0 && b.Checkpoint == nil
+}
+
+func stampObservation(obs adapter.Observation, observedAt time.Time, cp *model.SourceCheckpoint, p Pricer) store.ObservationBatch {
+	events, activity, contexts := obs.Events, obs.Activity, obs.TurnContexts
 	stamped := make([]model.UsageEvent, len(events))
 	for i, e := range events {
 		if e.ObservedTime.IsZero() {
@@ -487,9 +530,9 @@ func storeObservation(ctx context.Context, apply func(context.Context, store.Obs
 		}
 		changes[i] = change
 	}
-	return apply(ctx, store.ObservationBatch{
+	return store.ObservationBatch{
 		Events: stamped, Activity: acts, TurnContexts: ctxs, CodeChanges: changes, Checkpoint: cp,
-	})
+	}
 }
 
 // stampCost prices an event at the table in effect right now. A model no rung

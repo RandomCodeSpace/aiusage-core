@@ -6,9 +6,10 @@ executable or TUI dependency is required.
 
 ## Go and platforms
 
-The minimum Go version is declared in [go.mod](go.mod), currently 1.25.13.
-[.go-version](.go-version) pins the current integration toolchain, 1.26.6,
-matching UAM. These are deliberate test versions, not floating aliases for the
+The minimum Go version is declared in [go.mod](go.mod), currently 1.26.12.
+[.go-version](.go-version) pins the current integration toolchain, also 1.26.12.
+It is the lowest version without a known vulnerability in the code that this
+library calls. These are deliberate test versions, not floating aliases for the
 latest Go release. Normal builds use `CGO_ENABLED=0`. Only the race-detector
 job enables CGO and requires a C compiler.
 
@@ -112,6 +113,33 @@ parts describe different snapshots. Separate API calls can see different
 committed snapshots, and `SQLITE_BUSY` remains possible under the documented
 timeout. Stop collection before migration or restore, and keep backups outside
 the live database bundle. The caller owns retention and recovery policy.
+
+## Group commits
+
+A pass commits many sources in one transaction, and so with one disk sync, when
+the store has the optional `ApplyBatches` method. `*store.Ledger` has it. A store
+without it gets one `ApplyBatch` call for each source, as before.
+
+- A group closes at 256 sources or 8,192 rows. One source is never divided, so
+  one large source can exceed the row limit.
+- A savepoint isolates each source. A source that fails leaves no rows and no
+  checkpoint, `CycleStats.Errors` names it, and the next pass reads it again. The
+  other sources of the group commit.
+- Aggregate snapshots and Claude reconciliation keep their own transactions. The
+  open group commits before them.
+- After a cancellation, the sources that were read completely still commit. A
+  source that was being read is dropped and read again.
+- A crash before the commit loses the whole group: rows and checkpoints together.
+  The next pass reads these sources again. No row is lost that a checkpoint
+  covers, and no row counts twice.
+- A group waits one busy timeout for the write lock. If another writer keeps the
+  lock for longer, the whole group fails and the next pass reads it again.
+
+If a source file is deleted after the crash and before the next pass, the usage
+that was in the lost group cannot be recovered. This is accepted. The same loss
+was always possible for a file that is deleted before a pass reads it. A group
+makes the window larger: from one source to at most 256 sources of one pass.
+Usage that a commit already stored stays in the ledger.
 
 ## Accounting guarantees
 
