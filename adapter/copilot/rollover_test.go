@@ -11,21 +11,6 @@ import (
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
-// The spans of one subagent call, in the order in which the CLI writes them. The
-// session store of the fixture holds the cost of the tool call.
-const (
-	splitChat = `{"type":"span","traceId":"t1","spanId":"chatA","parentSpanId":"agent1","name":"chat gpt-5-mini",` +
-		`"endTime":[1786800002,0],"attributes":{"gen_ai.operation.name":"chat",` +
-		`"gen_ai.response.model":"gpt-5-mini","gen_ai.conversation.id":"` + fixtureSession + `",` +
-		`"gen_ai.usage.input_tokens":100,"gen_ai.usage.output_tokens":10}}` + "\n"
-	splitAgent = `{"type":"span","traceId":"t1","spanId":"agent1","parentSpanId":"tool1","name":"invoke_agent task",` +
-		`"endTime":[1786800003,0],"attributes":{"gen_ai.operation.name":"invoke_agent",` +
-		`"gen_ai.agent.name":"task","gen_ai.conversation.id":"` + fixtureSession + `"}}` + "\n"
-	splitTool = `{"type":"span","traceId":"t1","spanId":"tool1","name":"execute_tool task",` +
-		`"startTime":[1786800000,0],"attributes":{"gen_ai.operation.name":"execute_tool",` +
-		`"gen_ai.tool.name":"task","gen_ai.tool.call.id":"call_0023","gen_ai.conversation.id":"` + fixtureSession + `"}}` + "\n"
-)
-
 // writeExport writes the files of one export below home.
 func writeExport(t *testing.T, home string, files map[string]string) {
 	t.Helper()
@@ -66,66 +51,6 @@ func TestArchiveLikeNameKeepsItsSummary(t *testing.T) {
 			t.Errorf("events = %+v, want the chat span only", obs.Events)
 		}
 	})
-}
-
-// TestRolloverKeepsSubagentParents: the parents of a subagent call can be in
-// other files, and the tool call of a background agent comes first. The call must keep its agent and its vendor cost, and the cost of
-// one tool call must never count twice.
-func TestRolloverKeepsSubagentParents(t *testing.T) {
-	chatB := strings.ReplaceAll(splitChat, "chatA", "chatB")
-	for name, tc := range map[string]struct {
-		files         map[string]string
-		calls, priced int
-	}{
-		"one file":    {map[string]string{"export.jsonl": splitChat + splitAgent + splitTool}, 1, 1},
-		"two files":   {map[string]string{"export.1.jsonl": splitChat, "export.jsonl": splitAgent + splitTool}, 1, 1},
-		"three files": {map[string]string{"export.9.jsonl": splitChat, "export.10.jsonl": splitAgent, "export.jsonl": splitTool}, 1, 1},
-		"background":  {map[string]string{"export.1.jsonl": splitTool, "export.2.jsonl": splitChat, "export.jsonl": splitAgent}, 1, 1},
-		"two calls":   {map[string]string{"export.1.jsonl": splitChat, "export.2.jsonl": chatB + splitAgent, "export.jsonl": splitTool}, 2, 1},
-	} {
-		t.Run(name, func(t *testing.T) {
-			home := t.TempDir()
-			writeExport(t, home, tc.files)
-			buildStore(t, filepath.Join(home, copilotDirName, costDBName))
-			obs := collectObs(t, home)
-			total, priced := sumCost(obs.Events)
-			if len(obs.Events) != tc.calls || priced != tc.priced || total != 10441 {
-				t.Errorf("%d events, %d priced, %d micro USD; want %d, %d, 10441", len(obs.Events), priced, total, tc.calls, tc.priced)
-			}
-			if len(obs.TurnContexts) != tc.calls {
-				t.Errorf("turn contexts = %+v, want one for each call", obs.TurnContexts)
-			}
-		})
-	}
-}
-
-// TestDeletedArchiveKeepsItsSummaryOut: the CLI keeps its archives, but a user can
-// delete them. The export that continues still opens with the summary of a call
-// that the ledger already has.
-func TestDeletedArchiveKeepsItsSummaryOut(t *testing.T) {
-	home := t.TempDir()
-	writeExport(t, home, map[string]string{"export.1.jsonl": rollChat, "export.jsonl": rollSummary})
-	dir := filepath.Join(home, copilotDirName, otelDirName)
-	src := adapter.Source{Tool: model.ToolCopilot, Path: filepath.Join(dir, "export.jsonl")}
-	first, err := Adapter{}.CollectIncremental(context.Background(), src, nil)
-	if err != nil || len(first.Events) != 0 || first.Checkpoint == nil {
-		t.Fatalf("first pass: err=%v events=%+v checkpoint=%v", err, first.Events, first.Checkpoint)
-	}
-	if err := os.Remove(filepath.Join(dir, "export.1.jsonl")); err != nil {
-		t.Fatal(err)
-	}
-	cp := first.Checkpoint
-	for _, body := range []string{"", rollSummary + strings.ReplaceAll(rollChat, "trace-r", "trace-s")} {
-		writeExport(t, home, map[string]string{"export.jsonl": body})
-		obs, err := Adapter{}.CollectIncremental(context.Background(), src, cp)
-		if err != nil || obs.Checkpoint == nil {
-			t.Fatalf("err=%v checkpoint=%v", err, obs.Checkpoint)
-		}
-		cp = obs.Checkpoint
-		if want := strings.Count(body, `"chat"`); len(obs.Events) != want {
-			t.Errorf("events = %+v, want %d new call", obs.Events, want)
-		}
-	}
 }
 
 // TestCacheWriteSplitWithExporterTotal: a total of input plus output says that

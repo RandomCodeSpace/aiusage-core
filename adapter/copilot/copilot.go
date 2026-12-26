@@ -46,7 +46,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -342,9 +341,6 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 	newCp := &model.SourceCheckpoint{
 		Tool: model.ToolCopilot, SourcePath: src.Path, Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano(),
 	}
-	if cp != nil {
-		newCp.State = cp.State
-	}
 
 	records, skipped, err := readRecords(f)
 	if err != nil {
@@ -381,24 +377,12 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 		}
 	}
 
-	emitted := filterEmitted(cands)
-	if newCp.State == stateRolledOver {
-		emitted = slices.DeleteFunc(emitted, isRepeat)
-	}
-	before := len(emitted)
-	emitted, err = dropArchivedRepeats(emitted, src.Path)
+	emitted, err := dropArchivedRepeats(filterEmitted(cands), src.Path)
 	if err != nil {
 		// Unknown repeats: hold the file back rather than count twice.
 		return adapter.Observation{}, fmt.Errorf("copilot: read archives of %s: %w", src.Path, err)
 	}
-	if len(emitted) < before {
-		newCp.State = stateRolledOver
-	}
-	later, err := addSiblingSpans(emitted, spans, src.Path)
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("copilot: read files beside %s: %w", src.Path, err)
-	}
-	attributeSubAgentCost(emitted, spans, later, costDBOf(src))
+	attributeSubAgentCost(emitted, spans, costDBOf(src))
 	events := candidatesToEvents(emitted, src.Path)
 
 	return adapter.Observation{
@@ -465,7 +449,7 @@ func ancestorSpan(rec *otelRecord, spans map[string]*otelRecord, want func(*otel
 // 'agent'. It is the claude-code discipline applied to a span tree: the value
 // comes from an EXACT structural join and never from adjacency.
 //
-// The join is the span's own parent chain, inside one export. Every `chat` span
+// The join is the span's own parent chain, inside one file. Every `chat` span
 // has an `invoke_agent` span as its direct parent (measured: 43 of 43, at zero
 // hops), and that span carries `gen_ai.agent.name` when — and only when — the
 // turn ran as a subagent: the session's own agent is `gen_ai.agent.id =
