@@ -92,6 +92,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
@@ -689,8 +691,9 @@ type pendingCall struct {
 // openTranscript opens the transcript read-only and returns a reader over its
 // logical JSONL lines, plus a closer for whatever it wrapped.
 //
-// A `.zstd` transcript is a concatenation of independent frames; frameReader
-// checks and joins them. The decode is bounded by maxDecoded.
+// A `.zstd` transcript is a concatenation of independent frames; the decoder
+// consumes them as one stream, which is exactly how the file is meant to be
+// read back. The decode is bounded by maxDecoded.
 func openTranscript(path string) (io.Reader, func(), error) {
 	f, err := os.Open(path) // read-only; never O_RDWR, never locked
 	if err != nil {
@@ -699,18 +702,23 @@ func openTranscript(path string) (io.Reader, func(), error) {
 	if !strings.HasSuffix(path, ".zstd") {
 		return f, func() { _ = f.Close() }, nil
 	}
-	fi, err := f.Stat()
+	// Concurrency 1: a decoder that spawns goroutines per frame would make a
+	// per-cycle scan of many sessions unbounded in threads for no gain here.
+	z, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxWindow))
 	if err != nil {
 		_ = f.Close()
 		return nil, nil, err
 	}
-	z, err := newFrameReader(f, fi.Size())
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	return z, func() { z.Close(); _ = f.Close() }, nil
+	return &boundedReader{r: z, left: maxDecoded}, func() { z.Close(); _ = f.Close() }, nil
 }
+
+const (
+	// maxWindow is the largest zstd window that DSH itself can read. The window is
+	// allocated before any data is checked.
+	maxWindow = 128 << 20
+	// maxLine bounds the memory for one record. A longer line is skipped.
+	maxLine = 64 << 20
+)
 
 // errTooLarge is returned once a decompressed transcript passes maxDecoded.
 var errTooLarge = fmt.Errorf("decompressed transcript exceeds %d bytes", int64(maxDecoded))
@@ -734,6 +742,23 @@ func (b *boundedReader) Read(p []byte) (int, error) {
 	n, err := b.r.Read(p)
 	b.left -= int64(n)
 	return n, err
+}
+
+// readLine reads one line into line. It drops a line that is longer than maxLine
+// and reports it, so that the later records are still read.
+func readLine(br *bufio.Reader, line *bytes.Buffer) (tooLong bool, err error) {
+	line.Reset()
+	for {
+		part, err := br.ReadSlice('\n')
+		if tooLong = tooLong || line.Len()+len(part) > maxLine; tooLong {
+			line.Reset()
+		} else {
+			line.Write(part)
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return tooLong, err
+		}
+	}
 }
 
 // readTranscript decodes one session log into usage events, activity and turn
@@ -820,9 +845,7 @@ func readTranscript(ctx context.Context, path string, mtime time.Time) (result, 
 
 	if hdr.IsSeeded && !res.seedEnded {
 		// DSH writes the marker before the first record of the child, so without
-		// it every record is a copy. If the marker is there but damaged, own
-		// records can follow. They then name the parent too, but their usage
-		// keys do not hold the session, so each call still counts one time.
+		// it every record is a copy.
 		res.endSeed(hdr, calls)
 	}
 	res.activity = resolveCalls(calls, anchors, hdr, path)

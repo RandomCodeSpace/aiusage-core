@@ -279,29 +279,6 @@ func TestForkReadBeforeSeedMarkerNamesParent(t *testing.T) {
 	}
 }
 
-// If the marker itself is damaged, the child's own call names the parent. Its
-// usage is still read, and it still counts one time after a repair.
-func TestForkWithDamagedSeedMarkerCountsOnce(t *testing.T) {
-	lines := fixture030(t, "live-0.3.0-rc.5-fork-child.jsonl")
-	marker := len(lines) - 2
-	frame := zstdFrames(t, [][]string{lines[marker : marker+1]})
-	frame[len(frame)-1] ^= 1
-	head, tail := zstdFrames(t, [][]string{lines[:marker]}), zstdFrames(t, [][]string{lines[marker+1:]})
-	damaged, err := collectBytes(t, bytes.Join([][]byte{head, frame, tail}, nil))
-	if err == nil || damaged.Checkpoint != nil || len(damaged.Events) != 6 || len(damaged.TurnContexts) != 0 {
-		t.Fatalf("damaged = %d events, %+v, %v", len(damaged.Events), damaged.Checkpoint, err)
-	}
-	repaired, err := collectBytes(t, zstdFrames(t, [][]string{lines}))
-	if err != nil || len(repaired.Events) != 6 {
-		t.Fatalf("repaired = %d events, %v", len(repaired.Events), err)
-	}
-	for i, ev := range damaged.Events {
-		if ev.SessionID != forkParent || ev.DedupKey != repaired.Events[i].DedupKey {
-			t.Errorf("event = %+v", ev)
-		}
-	}
-}
-
 // The agent preset is a header field, so it is true only for the child's own
 // records. This capture has no preset; the test adds one.
 func TestForkSeedMarkerWithholdsParentContext(t *testing.T) {
