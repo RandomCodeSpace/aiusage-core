@@ -252,6 +252,11 @@ type ckptState struct {
 	Inherited bool `json:"inherited,omitempty"`
 }
 
+// isVersion1 reports whether version 1 wrote the state. Version is the first field.
+func isVersion1(state string) bool {
+	return strings.HasPrefix(state, `{"version":1,`) || state == `{"version":1}`
+}
+
 // Collect reads one JSONL session file in full and returns its usage events.
 func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Observation, error) {
 	return a.CollectIncremental(ctx, src, nil)
@@ -293,12 +298,13 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		counted int64
 	)
 	if cp != nil {
+		// Most files do not change, so this check does not decode the state.
+		if cp.Size == size && cp.MTimeNS == mtimeNS && !isVersion1(cp.State) {
+			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
+		}
 		var old ckptState
 		if json.Unmarshal([]byte(cp.State), &old) != nil && cp.State != "" {
 			old = ckptState{} // unknown history: replay it like the oldest state
-		}
-		if cp.Size == size && cp.MTimeNS == mtimeNS && old.Version != 1 {
-			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 		}
 		// Tail-read only on pure growth. A shrink or same-size change means
 		// unknown history: restart from zero with a fresh baseline.
