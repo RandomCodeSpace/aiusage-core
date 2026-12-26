@@ -52,7 +52,6 @@ package copilot
 // size+mtime.
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -110,6 +109,12 @@ type hookStartData struct {
 	HookType string `json:"hookType"`
 }
 
+// sessionEventsState marks a checkpoint of the current decoder. A checkpoint
+// without it is from a release that did not know skill.invoked_ref. Such a file
+// is read once more, and the event ids keep the known rows from counting twice.
+// Change it when the decoder learns a new record type.
+const sessionEventsState = "skill-ref"
+
 // collectSessionEvents reads one session's events.jsonl and returns its skill
 // and hook rows. The file is gated on size+mtime and otherwise re-read whole:
 // the dedup keys are the provider's own event ids, so a re-read conflict-skips
@@ -121,11 +126,12 @@ func collectSessionEvents(ctx context.Context, src adapter.Source, cp *model.Sou
 		return adapter.Observation{}, nil // absent/unreadable: written lazily, so normal
 	}
 	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
-	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS {
+	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS && cp.State == sessionEventsState {
 		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 	}
 	newCp := &model.SourceCheckpoint{
 		Tool: model.ToolCopilot, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
+		State: sessionEventsState,
 	}
 
 	session := sessionOf(src)
@@ -139,20 +145,11 @@ func collectSessionEvents(ctx context.Context, src adapter.Source, cp *model.Sou
 
 	var activity []model.ActivityEvent
 	var started time.Time
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024) // a record can hold a whole tool result
-	for sc.Scan() {
-		if ctx.Err() != nil {
-			// Partial parse: no checkpoint, so the next cycle re-reads in full.
-			return adapter.Observation{Activity: activity}, ctx.Err()
-		}
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
-		}
+	// A record can hold a whole tool result, so a line can be large.
+	skipped, err := eachLine(f, func(line []byte) error {
 		var rec sessionEventLine
 		if err := json.Unmarshal(line, &rec); err != nil {
-			continue // a malformed line is skipped, never fatal
+			return ctx.Err() // a malformed line is skipped, never fatal
 		}
 		if rec.Type == typeSessionStart && started.IsZero() {
 			started = eventTimestamp(rec.Timestamp, time.Time{})
@@ -160,14 +157,19 @@ func collectSessionEvents(ctx context.Context, src adapter.Source, cp *model.Sou
 		if a, ok := toSessionActivity(rec, session, fallbackTS, src.Path); ok && !a.EventTime.Before(started) {
 			activity = append(activity, a)
 		}
+		return ctx.Err()
+	})
+	if ctx.Err() != nil {
+		// Partial parse: no checkpoint, so the next cycle re-reads in full.
+		return adapter.Observation{Activity: activity}, ctx.Err()
 	}
-	if err := sc.Err(); err != nil {
+	if err != nil {
 		// The read did not complete: no checkpoint, so the next cycle retries
 		// even though size+mtime have not moved.
 		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
 	}
 
-	return adapter.Observation{Activity: activity, Checkpoint: newCp}, nil
+	return adapter.Observation{Activity: activity, Checkpoint: newCp}, skippedError(src.Path, skipped)
 }
 
 // toSessionActivity converts one envelope into a skill or hook row. Anything

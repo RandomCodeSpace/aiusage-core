@@ -39,7 +39,9 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -219,8 +221,8 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 	}
 
 	if env := strings.TrimSpace(os.Getenv(ExporterEnv)); env != "" {
-		if fi, err := os.Stat(env); err == nil && !fi.IsDir() {
-			add(env)
+		if p, ok := absFile(env); ok { // an open of a named pipe would block
+			add(p)
 		}
 		for _, p := range rolloverArchives(env) {
 			add(p)
@@ -368,7 +370,7 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 		Tool: model.ToolCopilot, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
 	}
 
-	records, err := readRecords(src.Path)
+	records, skipped, err := readRecords(src.Path)
 	if err != nil {
 		// Failed or partial read: no checkpoint, so the next cycle retries even
 		// if size+mtime are unchanged. Partial records are dropped too —
@@ -377,7 +379,7 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
 	}
 	if len(records) == 0 {
-		return adapter.Observation{Checkpoint: newCp}, nil
+		return adapter.Observation{Checkpoint: newCp}, skippedError(src.Path, skipped)
 	}
 
 	fallbackTS := fi.ModTime().UTC()
@@ -412,7 +414,7 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 		Activity:     activity,
 		TurnContexts: turnContexts(emitted, events, spans, src.Path),
 		Checkpoint:   newCp,
-	}, nil
+	}, skippedError(src.Path, skipped)
 }
 
 // costDBOf returns the session store path recorded on the source, if any.
@@ -551,35 +553,76 @@ type spanContextObj struct {
 }
 
 // readRecords streams the file line by line into typed records, keeping only
-// lines that contain the "attributes" marker and decode as JSON objects. A
-// non-nil error (open failure or scanner error) means the read did not
-// complete; the caller must not checkpoint the file.
-func readRecords(path string) ([]*otelRecord, error) {
+// lines that contain the "attributes" marker and decode as JSON objects. skipped
+// counts the oversized lines. A non-nil error (open or read failure) means the
+// read did not complete; the caller must not checkpoint the file.
+func readRecords(path string) (out []*otelRecord, skipped int, err error) {
 	f, err := os.Open(path) // O_RDONLY
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 
-	var out []*otelRecord
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024) // OTEL lines can be large
-	for sc.Scan() {
-		line := sc.Bytes()
+	skipped, err = eachLine(f, func(line []byte) error {
 		if !bytes.Contains(line, []byte(attrMarker)) {
-			continue
+			return nil
 		}
 		rec := &otelRecord{}
 		if err := json.Unmarshal(line, rec); err != nil {
-			continue
+			return nil
 		}
 		rec.ts, rec.hasTS = timestampFromRecord(rec)
 		if !rec.hasTS {
 			rec.stamp = contentStamp(line)
 		}
 		out = append(out, rec)
+		return nil
+	})
+	return out, skipped, err
+}
+
+// maxLineBytes bounds the memory for one line of an export or an events file.
+const maxLineBytes = 16 * 1024 * 1024
+
+// eachLine calls visit for each line of r, without its line end. The line is
+// only valid during the call. A line above maxLineBytes is dropped and counted,
+// so it does not hide the lines after it.
+func eachLine(r io.Reader, visit func(line []byte) error) (skipped int, err error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var line []byte
+	tooLong := false
+	for {
+		part, err := br.ReadSlice('\n')
+		if tooLong = tooLong || len(line)+len(part) > maxLineBytes; !tooLong {
+			line = append(line, part...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil && err != io.EOF {
+			return skipped, err
+		}
+		if tooLong {
+			skipped++
+		} else if body := bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r")); len(body) > 0 {
+			if err := visit(body); err != nil {
+				return skipped, err
+			}
+		}
+		if err == io.EOF {
+			return skipped, nil
+		}
+		line, tooLong = line[:0], false
 	}
-	return out, sc.Err()
+}
+
+// skippedError reports dropped lines. The read itself completed, so the caller
+// still returns its rows and its checkpoint.
+func skippedError(path string, skipped int) error {
+	if skipped == 0 {
+		return nil
+	}
+	return fmt.Errorf("copilot: skipped %d oversized record(s) in %s", skipped, path)
 }
 
 // traceContext accumulates fallback model/session for records sharing a traceId.
