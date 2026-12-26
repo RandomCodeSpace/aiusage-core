@@ -155,8 +155,8 @@ func (Adapter) Capabilities() model.ToolCapability {
 }
 
 // Discover finds every OTEL JSONL file under <root>/.copilot/otel (recursively)
-// and, additively, the single file named by COPILOT_OTEL_FILE_EXPORTER_PATH,
-// then every <root>/.copilot/session-state/<id>/events.jsonl. Each file becomes
+// and, additively, the file named by COPILOT_OTEL_FILE_EXPORTER_PATH with its
+// rolled-over archives, then every <root>/.copilot/session-state/<id>/events.jsonl. Each file becomes
 // one Source; the session store rides along on the OTEL sources as
 // Meta["cost_db"] rather than becoming one of its own (see the metaCostDB
 // comment). Every absence is normal and reported as no source and no error: the
@@ -222,6 +222,9 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 		if fi, err := os.Stat(env); err == nil && !fi.IsDir() {
 			add(env)
 		}
+		for _, p := range rolloverArchives(env) {
+			add(p)
+		}
 	}
 
 	if root != "" {
@@ -269,6 +272,42 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 	}
 
 	return sources, nil
+}
+
+// rolloverActive returns the export file that path is an archive of. With
+// COPILOT_OTEL_FILE_EXPORTER_MAX_BYTES (CLI 1.0.122 and later) the CLI renames a
+// full export to <stem>.<n>.<ext>, or <stem>.<n> without an extension.
+func rolloverActive(path string) (string, bool) {
+	ext := filepath.Ext(path)
+	stem := strings.TrimSuffix(path, ext)
+	if isRolloverNumber(ext) {
+		return stem, true
+	}
+	if num := filepath.Ext(stem); isRolloverNumber(num) {
+		return strings.TrimSuffix(stem, num) + ext, true
+	}
+	return "", false
+}
+
+func isRolloverNumber(ext string) bool {
+	n, err := strconv.ParseUint(strings.TrimPrefix(ext, "."), 10, 63)
+	return err == nil && n > 0
+}
+
+// rolloverArchives lists the archives beside one export file.
+func rolloverArchives(active string) []string {
+	entries, err := os.ReadDir(filepath.Dir(active))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, de := range entries {
+		p := filepath.Join(filepath.Dir(active), de.Name())
+		if a, ok := rolloverActive(p); ok && a == filepath.Clean(active) && adapter.WalkEntryIsFile(de, p) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // absFile resolves path and reports whether it names an existing regular file.
@@ -364,7 +403,7 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 		}
 	}
 
-	emitted := filterEmitted(cands)
+	emitted := dropRolledOverSummaries(filterEmitted(cands), src.Path)
 	attributeSubAgentCost(emitted, spans, costDBOf(src))
 	events := candidatesToEvents(emitted, src.Path)
 
@@ -650,6 +689,13 @@ func toCandidate(rec *otelRecord, index int, fallbackTS time.Time, traceModels, 
 	} else {
 		input -= cacheRead
 	}
+	// Cache-write is a subset of input too. The vendor's own price rows prove it:
+	// input 4 + cache_read 1,739 + cache_write 3,379 = input_tokens 5,122. An
+	// exporter that reports its own total keeps its split, because that total
+	// decides what its input contains.
+	if totalAttr <= 0 && cacheCreation <= input {
+		input -= cacheCreation
+	}
 
 	// Reconcile against the provider total. extra == reasoning per spec; the
 	// fallback may fill output or grow reasoning, never shrink known parts.
@@ -752,6 +798,34 @@ func filterEmitted(cands []*candidate) []*candidate {
 				!respHit(c, chatResp) && !respHit(c, infResp) && !respHit(c, turnResp)
 		}
 		if c.emit {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// dropRolledOverSummaries removes the agent-summary spans of a rolled-over
+// export. The CLI writes a summary after its chat spans, so a rollover can put
+// the two in different files. Suppression sees one file only and would keep the
+// summary, which repeats every call of the turn. The writers that roll over
+// always write the chat spans, so the summary adds nothing.
+//
+// The directory is read after the export file, and only when a summary survived.
+// A rollover between discovery and this read is therefore seen.
+func dropRolledOverSummaries(cands []*candidate, path string) []*candidate {
+	hasSummary := false
+	for _, c := range cands {
+		hasSummary = hasSummary || c.source == srcAgentSummarySpan
+	}
+	if !hasSummary {
+		return cands
+	}
+	if _, archive := rolloverActive(path); !archive && len(rolloverArchives(path)) == 0 {
+		return cands
+	}
+	var out []*candidate
+	for _, c := range cands {
+		if c.source != srcAgentSummarySpan {
 			out = append(out, c)
 		}
 	}

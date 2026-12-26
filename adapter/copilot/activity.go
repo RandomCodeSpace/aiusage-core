@@ -100,6 +100,12 @@ func isToolCallSpan(rec *otelRecord, attrs map[string]json.RawMessage) bool {
 //     (two in the measured session, one usage row each), so it identifies a
 //     conversation, not a turn.
 //
+// Since 1.0.124 most execute_tool spans do name their chat span, in
+// github.copilot.model_call.span_id. It is not used: the span does not say how
+// many calls its turn made, and a poll can see the first call of a turn before
+// the last one is written. CallsInTurn would then be too small in a row that can
+// never be corrected, and the turn would be attributed more than once.
+//
 // The remaining option would be to pick the chat span whose time window
 // contains the call — a positional guess dressed as a join, which would start
 // mis-attributing the moment copilot overlapped a call with the next turn (in

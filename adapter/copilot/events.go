@@ -30,7 +30,7 @@ package copilot
 // `subagent.started.data.agentDescription`). None of them has a field to land
 // in. The decode is TWO-STAGE and an ALLOW-LIST at both stages: the outer
 // struct names only type/id/timestamp and keeps `data` as raw bytes, and the
-// data bytes are decoded ONLY for the two record types this reads, into structs
+// data bytes are decoded ONLY for the record types this reads, into structs
 // carrying one string each. So `data.content` is never a value in this process
 // for any record, and `data.name` is never one for any record that is not a
 // skill invocation. A field this package has not been taught about contributes
@@ -65,15 +65,26 @@ import (
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
-// The two record types this reads, and nothing else.
+// The record types that become activity, and nothing else.
+//
+// skill.invoked_ref is a skill invocation too. Since 1.0.84 the CLI writes the
+// full skill.invoked record once per session and skill body, and this short form
+// for each later invocation. The two never describe the same invocation.
 //
 // hook.start rather than hook.end: the invocation is the fact, one row per
 // firing, and a hook that never returned still fired (locally 21 starts against
 // 18 ends). Counting both would double every completed hook.
 const (
-	typeSkillInvoked = "skill.invoked"
-	typeHookStart    = "hook.start"
+	typeSkillInvoked    = "skill.invoked"
+	typeSkillInvokedRef = "skill.invoked_ref"
+	typeHookStart       = "hook.start"
 )
+
+// typeSessionStart opens each file. Only its timestamp is read. /fork copies the
+// records of the parent session, with their ids and times, behind a new
+// session.start. A record that is older than session.start is such a copy, and
+// the file of the parent session already reports it.
+const typeSessionStart = "session.start"
 
 // sessionEventLine is stage one of the decode: the envelope, with `data` left
 // as bytes. `parentId` and `agentId` are not named because nothing reads them,
@@ -127,6 +138,7 @@ func collectSessionEvents(ctx context.Context, src adapter.Source, cp *model.Sou
 	defer f.Close()
 
 	var activity []model.ActivityEvent
+	var started time.Time
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024) // a record can hold a whole tool result
 	for sc.Scan() {
@@ -142,7 +154,10 @@ func collectSessionEvents(ctx context.Context, src adapter.Source, cp *model.Sou
 		if err := json.Unmarshal(line, &rec); err != nil {
 			continue // a malformed line is skipped, never fatal
 		}
-		if a, ok := toSessionActivity(rec, session, fallbackTS, src.Path); ok {
+		if rec.Type == typeSessionStart && started.IsZero() {
+			started = eventTimestamp(rec.Timestamp, time.Time{})
+		}
+		if a, ok := toSessionActivity(rec, session, fallbackTS, src.Path); ok && !a.EventTime.Before(started) {
 			activity = append(activity, a)
 		}
 	}
@@ -170,7 +185,7 @@ func toSessionActivity(rec sessionEventLine, session string, fallbackTS time.Tim
 	var kind model.ActivityKind
 	var name string
 	switch rec.Type {
-	case typeSkillInvoked:
+	case typeSkillInvoked, typeSkillInvokedRef:
 		var d skillInvokedData
 		if err := json.Unmarshal(rec.Data, &d); err != nil {
 			return model.ActivityEvent{}, false

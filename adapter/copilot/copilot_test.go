@@ -80,9 +80,9 @@ func TestChatSpanAndDuplicateInferenceSuppression(t *testing.T) {
 	}
 	e := evs[0]
 
-	// Token map: Input = 19452 - min(19452,123) = 19329; cache_read separate.
-	if e.InputTokens != 19329 {
-		t.Errorf("InputTokens = %d, want 19329", e.InputTokens)
+	// Token map: Input = 19452 - 123 cache_read - 25 cache_write = 19304.
+	if e.InputTokens != 19304 {
+		t.Errorf("InputTokens = %d, want 19304", e.InputTokens)
 	}
 	if e.OutputTokens != 281 {
 		t.Errorf("OutputTokens = %d, want 281", e.OutputTokens)
@@ -97,7 +97,7 @@ func TestChatSpanAndDuplicateInferenceSuppression(t *testing.T) {
 		t.Errorf("ReasoningTokens = %d, want 128", e.ReasoningTokens)
 	}
 	// Copilot reports reasoning inside output, so it is not added again.
-	wantTotal := int64(19329 + 281 + 25 + 123)
+	wantTotal := int64(19304 + 281 + 25 + 123)
 	if e.TotalTokens != wantTotal {
 		t.Errorf("TotalTokens = %d, want %d", e.TotalTokens, wantTotal)
 	}
