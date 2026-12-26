@@ -1,0 +1,30 @@
+{
+  "id": "msg_2b3dc334d001yrWr6LCM2jgdzi",
+  "sessionID": "ses_d4c23cd83ffeEf6CR81WRJlwl7",
+  "role": "assistant",
+  "time": {
+    "created": 1798313882445,
+    "completed": 1798313884262
+  },
+  "parentID": "msg_2b3dc32ad001ED0YluMel6ixFA",
+  "modelID": "deepseek-v4.1-flash:cloud",
+  "providerID": "capture",
+  "mode": "build",
+  "agent": "build",
+  "cost": 0,
+  "tokens": {
+    "total": 11213,
+    "input": 11096,
+    "output": 117,
+    "reasoning": 0,
+    "cache": {
+      "read": 0,
+      "write": 0
+    }
+  },
+  "finish": "tool-calls",
+  "path": {
+    "cwd": "/workspace/project",
+    "root": "/"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "id": "msg_2b3dc32ad001ED0YluMel6ixFA",
+  "sessionID": "ses_d4c23cd83ffeEf6CR81WRJlwl7",
+  "role": "user",
+  "time": {
+    "created": 1798313882285
+  },
+  "agent": "build",
+  "model": {
+    "providerID": "capture",
+    "modelID": "deepseek-v4.1-flash:cloud"
+  }
+}

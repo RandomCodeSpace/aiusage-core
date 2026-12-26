@@ -95,6 +95,8 @@ func collectV2(ctx context.Context, tx *sql.Tx, src adapter.Source, schema v2Sch
 		migrated = `AND NOT EXISTS (SELECT 1 FROM message o WHERE o.id = m.id
 			AND CASE WHEN json_valid(o.data) THEN json_extract(o.data, '$.time.completed') END > 0)`
 	}
+	// 2.x also copies the forks of 1.x, without a value in fork_session_id.
+	migrated += ` AND (s.fork_session_id IS NOT NULL OR NOT ` + forkCopy + `)`
 	pending, _ := json.Marshal(cursor.Pending)
 	// The payload is the 1.x shape that buildEvent reads. A compaction row holds
 	// the usage of the summary request; a failed one has no model. A row that is

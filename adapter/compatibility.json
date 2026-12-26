@@ -209,7 +209,7 @@
       "tool": "opencode",
       "harness": "OpenCode",
       "version": "2.6.7 SQLite (2.x tables); 1.19.6 SQLite (1.x tables); 1.1.65 native JSON fallback",
-      "captured_at": "2026-12-26T18:51:59Z",
+      "captured_at": "2026-12-26T19:38:12Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
@@ -218,10 +218,11 @@
         "2.6.7, new data folder: run --standalone with a prompt that reads a small text file, then continue the session with a second prompt, then stage and commit a revert of the second prompt through the api command and send one more prompt. Take the database after each step.",
         "2.6.7, sessions: one prompt that starts a sub-agent, then run --fork of that session, then session.compact through the api command, then one more prompt.",
         "Upgrade: with 1.19.6 run the same two prompts and one POST /session/{id}/summarize in a new data folder. Then run one prompt of 2.6.7 on that folder. The first two states are the 1.19.6 replay.",
+        "1.x fork and revert: with 1.19.6 in a new data folder with a git work folder, run one prompt that writes a file and one prompt that starts a sub-agent, then run --session <id> --fork with one prompt, then POST /session/{id}/revert for that prompt and send a new prompt in the fork. Then run one prompt of 2.6.7 in the fork. Take the database after each step. With 1.1.65: one prompt, POST /session/{id}/fork, and one prompt in the fork.",
         "2.0.0 from the npm package @opencode/cli-linux-x64: one prompt that reads the file. This version keeps the parts inside the message row.",
         "Replay each state, the same state again, the growth, and a full read against one ledger. The older 1.18.29, 1.18.4 and 1.1.65 fixtures and their tests did not change."
       ],
-      "sanitization": "Session, message, part and call ids, counters, model names, tool names, status values, rowids and timestamps are unchanged. Text, reasoning text, tool input and output, titles, snapshots and account columns are removed, and paths are replaced by /workspace/project. Executable SHA256: 2.6.7 e92f7128630d206bd32ae5a8e9adfed106b1c97082ffdc591e742ae6a396d34f; 1.19.6 aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173; 2.0.0 5bba9cb9e7676b8349b9f685dae9911dc0e9da51a1f5b3e5aa8805e08243c407. Fixture SHA256: live-2.6.7.sql e1b5d4707f007c8bc171f65a1dc8fd10696184d109b4ca38b4700bb77dd83bd7; live-2.6.7-sessions.sql 2cef9d4f4b9df5bdaf2e858025732cf825c1a7d105f3db37be55631f02356e7e; live-upgrade-1.19.6-2.6.7.sql e0c609584b9e5f3d2f1300fb9fc6bfe45b157f614d61dd75286ebb436f56ccce; live-2.0.0.sql 5687d97566773f8927d81d96e5d2de1dab1915fee7e185456c31e9d6550952a0; live-1.19.6.sql 9b102c058b06dd9c5ed5b13ed97d4fed4c615ccf4dfa5479cf4b0f3e291c29a6. The counters of every message agree with the proxy. The endpoint reported no reasoning tokens and no cache write, so these are zero in the new fixtures; adapter/opencode/testdata/writer-2.6.7-reasoning.sql (SHA256 f500c68630950969759fbcdd2cec493d49cb8aff6fcdaddb9c0df09ea97b4cce) closes this point: the real 2.6.7 executable wrote it, but the counters came from a local stub server, not from a model. The stub reported 220 reasoning tokens inside 301 completion tokens and 600 cached plus 50 cache-write tokens inside 1001 prompt tokens, total 1302; and, in the Anthropic shape, 310 thinking tokens inside 401 output tokens, with input 201, cache read 900 and cache write 70, sum 1572. The writer stores input, output without reasoning, reasoning, cache read and cache write as separate additive counters. TestWriter267ReasoningAndCacheAreAdditive pins both messages and both totals. Nonzero live reasoning is in the 1.18.4 fixture only. Not in any message row, and therefore not reported: title requests and code-mode generate requests (2.x adds them only to the running totals in session_v2). A failed compaction of 2.x stores its counters but no model. It counts with an empty model and has no price. No live fixture has such a row; TestV2FailedCompactionCountsWithoutModel uses a constructed row in the form of the 2.6.7 source. A 2.x fork copy has a message id msg_<event>_<number> and does not count, whatever the creation times are; the times decide only in a fork without such ids.",
+      "sanitization": "Session, message, part and call ids, counters, model names, tool names, status values, rowids and timestamps are unchanged. Text, reasoning text, tool input and output, titles, snapshots and account columns are removed, and paths are replaced by /workspace/project. Executable SHA256: 2.6.7 e92f7128630d206bd32ae5a8e9adfed106b1c97082ffdc591e742ae6a396d34f; 1.19.6 aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173; 2.0.0 5bba9cb9e7676b8349b9f685dae9911dc0e9da51a1f5b3e5aa8805e08243c407. Fixture SHA256: live-2.6.7.sql e1b5d4707f007c8bc171f65a1dc8fd10696184d109b4ca38b4700bb77dd83bd7; live-2.6.7-sessions.sql 2cef9d4f4b9df5bdaf2e858025732cf825c1a7d105f3db37be55631f02356e7e; live-upgrade-1.19.6-2.6.7.sql e0c609584b9e5f3d2f1300fb9fc6bfe45b157f614d61dd75286ebb436f56ccce; live-2.0.0.sql 5687d97566773f8927d81d96e5d2de1dab1915fee7e185456c31e9d6550952a0; live-1.19.6.sql 9b102c058b06dd9c5ed5b13ed97d4fed4c615ccf4dfa5479cf4b0f3e291c29a6. The counters of every message agree with the proxy. The endpoint reported no reasoning tokens and no cache write, so these are zero in the new fixtures; adapter/opencode/testdata/writer-2.6.7-reasoning.sql (SHA256 f500c68630950969759fbcdd2cec493d49cb8aff6fcdaddb9c0df09ea97b4cce) closes this point: the real 2.6.7 executable wrote it, but the counters came from a local stub server, not from a model. The stub reported 220 reasoning tokens inside 301 completion tokens and 600 cached plus 50 cache-write tokens inside 1001 prompt tokens, total 1302; and, in the Anthropic shape, 310 thinking tokens inside 401 output tokens, with input 201, cache read 900 and cache write 70, sum 1572. The writer stores input, output without reasoning, reasoning, cache read and cache write as separate additive counters. TestWriter267ReasoningAndCacheAreAdditive pins both messages and both totals. Nonzero live reasoning is in the 1.18.4 fixture only. Not in any message row, and therefore not reported: title requests and code-mode generate requests (2.x adds them only to the running totals in session_v2). A failed compaction of 2.x stores its counters but no model. It counts with an empty model and has no price. No live fixture has such a row; TestV2FailedCompactionCountsWithoutModel uses a constructed row in the form of the 2.6.7 source. A 2.x fork copy has a message id msg_<event>_<number> and does not count, whatever the creation times are; the times decide only in a fork without such ids. 1.x fork fixtures: adapter/opencode/testdata/live-1.19.6-fork-revert.sql SHA256 86f0ff2fc383e8a2a128927930eb9d22e0b3c4aa9952d2d72cce49e1c3ac0998; adapter/opencode/testdata/live-json-1.1.65-fork, SHA256 c3c226889d32c9cdabfda92aa819f67b9e73b16284e41866aa51a257be71867a over the sorted list of file hashes and relative names. File names and patches of the line-count snapshots are removed; only the added and deleted counts stay. A message that is older than its session is a copy of a 1.x fork and does not count, also after 2.x copied it. 1.x gives a fork no other mark. If the source session is deleted before the first collection, its usage is missing.",
       "surfaces": [
         {
           "name": "SQLite 2.x tables that 2.6.7 wrote",
@@ -344,6 +345,57 @@
             "nonzero_usage": true,
             "nonzero_vendor_cost": false,
             "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "SQLite fork, sub-agent and revert that 1.19.6 wrote, upgraded by 2.6.7",
+          "origin": "live",
+          "fixture": "adapter/opencode/testdata/live-1.19.6-fork-revert.sql",
+          "package": "./adapter/opencode",
+          "oracle": "TestLiveWriter1196ForkAndRevert",
+          "discriminator": "message.time_created before session.time_created for fork copies; rowids used again after a revert",
+          "required_anchors": [
+            "message.id",
+            "message.session_id",
+            "message.time_created",
+            "message.data",
+            "session.time_created",
+            "session.directory",
+            "part.message_id",
+            "part.data",
+            "session_message.time_created",
+            "session_v2.time_created"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "JSON message tree with a fork that 1.1.65 wrote",
+          "origin": "live",
+          "fixture": "adapter/opencode/testdata/live-json-1.1.65-fork",
+          "package": "./adapter/opencode",
+          "oracle": "TestLiveWriter1165JSONForkCopies",
+          "discriminator": "message time.created before time.created in storage/session/<project>/<sessionID>.json",
+          "required_anchors": [
+            "id",
+            "sessionID",
+            "modelID",
+            "tokens",
+            "time.created"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
             "unattributed_activity": false,
             "turn_context": false,
             "reasoning": false
