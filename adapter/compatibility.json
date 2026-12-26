@@ -496,26 +496,78 @@
     {
       "tool": "cline",
       "harness": "Cline CLI",
-      "version": "3.0.60",
-      "captured_at": "2026-08-31T15:06:46Z",
+      "version": "3.0.77",
+      "captured_at": "2026-12-26T18:52:04Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "cline --version",
-        "Create a mode-700 temporary capture root with empty work and data directories, then copy only the existing providers.json into data/settings with mode 600 so no session history is visible.",
-        "cline --plan --json --auto-approve false --cwd '<empty temporary work directory>' --data-dir '<temporary data directory>' --provider openai-compatible --model gemma4:31b-cloud --timeout 60 '<bounded arithmetic prompt that explicitly forbids tools>'"
+        "Install cline@3.0.77 from npm into a new directory. Use an empty HOME and empty XDG directories. Configure the provider with cline auth openai-compatible, a dummy key, glm-5.3-flash:cloud and the URL of a local proxy in front of Ollama that logs only token counters. Set CLINE_TRUST_WORKSPACE=1 for the temporary working directory.",
+        "Run one short headless prompt that reads a small file. Resume the session with cline -i --id and send one more prompt. Fork it with /fork and send one prompt. Import a hand-written Claude Code transcript with SessionImportService of @cline/core 0.2.3, resume it and send one prompt. Start a session that calls spawn_agent once.",
+        "Copy the session directories after the first prompt and at the end. Replay with TestLive3077Replay and compare with the proxy log. See adapter/clinecli/testdata/live-3.0.77.provenance.md."
       ],
-      "sanitization": "The 3.0.60 fixture replaces prompt, response, system prompt, process identity, team identity, and workspace paths while retaining the writer shape, timestamps, session/message identifiers, model/provider values, and token counters. The earlier 3.0.55 fixture retains its existing conversation-text replacements and exact-join shape. Provider credentials and settings were never copied into the repository fixture.",
+      "sanitization": "The 3.0.77 fixtures replace text, thinking, tool input and output, prompts, titles, system prompt, team name, source hash, process ID and all paths. IDs, timestamps, model and provider names, tool names and counters are real, except the two imported messages: their source transcript was written by hand. The 3.0.60 fixture replaces prompt, response, system prompt, process identity, team identity, and workspace paths while retaining the writer shape, timestamps, session/message identifiers, model/provider values, and token counters. The earlier 3.0.55 fixture retains its existing conversation-text replacements and exact-join shape. Provider credentials and settings were never copied into the repository fixture.",
       "surfaces": [
         {
-          "name": "session messages JSON with tool activity",
+          "name": "session messages JSON after one prompt (3.0.77)",
+          "origin": "live",
+          "fixture": "adapter/clinecli/testdata/live-3.0.77/first",
+          "package": "./adapter/clinecli",
+          "oracle": "TestLive3077Replay",
+          "discriminator": "assistant message with metrics and tool calls",
+          "required_anchors": [
+            "id",
+            "role",
+            "ts",
+            "modelInfo",
+            "metrics"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "session messages JSON with resume, fork, import and subagent (3.0.77)",
+          "origin": "live",
+          "fixture": "adapter/clinecli/testdata/live-3.0.77/second",
+          "package": "./adapter/clinecli",
+          "oracle": "TestLive3077Replay",
+          "discriminator": "message ids copied from the session in metadata.fork, metadata.importedFrom, and a subagent document",
+          "required_anchors": [
+            "id",
+            "role",
+            "ts",
+            "modelInfo",
+            "metrics"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "session messages JSON with tool activity (3.0.55)",
           "origin": "live",
           "fixture": "adapter/clinecli/testdata/live",
           "package": "./adapter/clinecli",
           "oracle": "TestLiveFixtureExactEvents",
           "discriminator": "assistant message with metrics",
-          "required_anchors": ["id", "role", "ts", "modelInfo", "metrics"],
+          "required_anchors": [
+            "id",
+            "role",
+            "ts",
+            "modelInfo",
+            "metrics"
+          ],
           "evidence": {
             "nonzero_usage": true,
             "nonzero_vendor_cost": false,
@@ -532,7 +584,13 @@
           "package": "./adapter/clinecli",
           "oracle": "TestLive306FixtureExactEvent",
           "discriminator": "assistant message with metrics from an isolated bounded run",
-          "required_anchors": ["id", "role", "ts", "modelInfo", "metrics"],
+          "required_anchors": [
+            "id",
+            "role",
+            "ts",
+            "modelInfo",
+            "metrics"
+          ],
           "evidence": {
             "nonzero_usage": true,
             "nonzero_vendor_cost": false,
@@ -544,9 +602,21 @@
         }
       ],
       "traps": [
-        {"name": "split-identity", "package": "./adapter/clinecli", "test": "TestDedupKeysSurviveTheWholeFileRewrite"},
-        {"name": "cumulative-vs-event", "package": "./adapter/clinecli", "test": "TestSessionAccumulatorIsNeverRead"},
-        {"name": "assigned-not-accumulated", "package": "./adapter/clinecli", "test": "TestActivityDivisorCountsOnlyEmittedRows"}
+        {
+          "name": "split-identity",
+          "package": "./adapter/clinecli",
+          "test": "TestDedupKeysSurviveTheWholeFileRewrite"
+        },
+        {
+          "name": "cumulative-vs-event",
+          "package": "./adapter/clinecli",
+          "test": "TestSessionAccumulatorIsNeverRead"
+        },
+        {
+          "name": "assigned-not-accumulated",
+          "package": "./adapter/clinecli",
+          "test": "TestActivityDivisorCountsOnlyEmittedRows"
+        }
       ],
       "gaps": []
     },

@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "session_id": "1798311114202_mhwln",
+  "source": "cli",
+  "pid": 0,
+  "started_at": "2026-12-26T18:51:54.204Z",
+  "exit_code": null,
+  "status": "idle",
+  "interactive": true,
+  "provider": "openai-compatible",
+  "model": "glm-5.3-flash:cloud",
+  "cwd": "/workspace/project",
+  "workspace_root": "/workspace/project",
+  "team_name": "redacted",
+  "enable_tools": true,
+  "enable_spawn": true,
+  "enable_teams": true,
+  "prompt": "redacted",
+  "metadata": {
+    "sessionHistoryOrigin": {
+      "mode": "user",
+      "version": "3.0.77"
+    },
+    "title": "redacted",
+    "totalCost": 0,
+    "aggregatedAgentsCost": 0,
+    "usage": {
+      "inputTokens": 11001,
+      "outputTokens": 89,
+      "cacheReadTokens": 5248,
+      "cacheWriteTokens": 0,
+      "totalCost": 0
+    },
+    "aggregateUsage": {
+      "inputTokens": 13134,
+      "outputTokens": 92,
+      "cacheReadTokens": 5248,
+      "cacheWriteTokens": 0,
+      "totalCost": 0
+    }
+  },
+  "messages_path": "/workspace/project/1798311114202_mhwln.messages.json"
+}
