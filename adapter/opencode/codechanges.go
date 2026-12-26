@@ -15,9 +15,16 @@ import (
 // after each assistant step. Session-level summary counters are placeholders.
 // These are recorded changes between producer snapshots, not a final session
 // diff or proof that every changed line was authored by the agent.
-func collectCodeChanges(ctx context.Context, tx *sql.Tx) ([]model.CodeChange, error) {
+//
+// A fork copies the user messages with their counts. A copy is emitted as
+// unknown, which also replaces the counts that an older version stored for it.
+func collectCodeChanges(ctx context.Context, tx *sql.Tx, sessionTimes bool) ([]model.CodeChange, error) {
+	copied := "0"
+	if sessionTimes {
+		copied = forkCopy
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT
-		m.id, m.session_id, s.directory, m.time_updated,
+		m.id, m.session_id, s.directory, m.time_updated, `+copied+`,
 		json_type(m.data, '$.summary.diffs'), d.type,
 		CASE WHEN d.type = 'object' THEN json_type(d.value, '$.additions') END,
 		CASE WHEN d.type = 'object' THEN json_extract(d.value, '$.additions') END,
@@ -51,9 +58,10 @@ func collectCodeChanges(ctx context.Context, tx *sql.Tx) ([]model.CodeChange, er
 	for rows.Next() {
 		var id, session, project string
 		var updated int64
+		var isCopy bool
 		var diffsType, entryType, addedType, removedType sql.NullString
 		var added, removed any
-		if err := rows.Scan(&id, &session, &project, &updated, &diffsType, &entryType,
+		if err := rows.Scan(&id, &session, &project, &updated, &isCopy, &diffsType, &entryType,
 			&addedType, &added, &removedType, &removed); err != nil {
 			return nil, fmt.Errorf("opencode: read line counts: %w", err)
 		}
@@ -67,7 +75,7 @@ func collectCodeChanges(ctx context.Context, tx *sql.Tx) ([]model.CodeChange, er
 		}
 		// Absent, null and empty arrays cannot distinguish disabled/missing
 		// snapshots from a revert. Emit unknown to replace any prior counts.
-		if !entryType.Valid || invalid {
+		if !entryType.Valid || invalid || isCopy {
 			continue
 		}
 		a, aOK := added.(int64)

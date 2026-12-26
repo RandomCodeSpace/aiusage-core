@@ -46,6 +46,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -218,6 +219,26 @@ func kindOf(src adapter.Source) string {
 var errInvalidTimestamp = errors.New("missing or invalid creation timestamp")
 var errInvalidMessage = errors.New("invalid message JSON")
 
+// forkCopy is true for a message m that a 1.x fork copied into its session s. The
+// fork (Session.fork in session/session.ts) creates a new session and writes the
+// messages of the source session into it, with new ids but with their old creation
+// times and counters. The writer adds a message of its own only after it created
+// the session, also in a sub-agent session, and an import keeps both times. 1.x
+// stores no other mark: the fork has no parent_id, and the user can change its
+// title.
+//
+// A copy never counts, also when the source session is gone. If somebody deletes
+// the source before the first collection, its usage is missing. The other choice
+// would count it twice when an earlier pass did read the source.
+//
+// Limit: a session from another computer with a clock ahead can have messages
+// that are later than a local fork of it. The copies in that fork count again.
+//
+// SQLite accepts text in an INTEGER column, and a number is less than a text. A
+// damaged time is therefore the same as a missing one: the message is not a copy.
+const forkCopy = `(typeof(m.time_created) = 'integer' AND typeof(s.time_created) = 'integer'
+	AND m.time_created > 0 AND m.time_created < s.time_created)`
+
 // dbState is private retry and file state. Missing or legacy state replays a
 // modern schema once, using the same persisted event identities.
 type dbState struct {
@@ -225,6 +246,10 @@ type dbState struct {
 	Pending []int64  `json:"pending,omitempty"`
 	Legacy  bool     `json:"legacy,omitempty"`
 	Files   *dbFiles `json:"files,omitempty"`
+	// ID names the message row at the watermark. A revert deletes the newest
+	// rows and SQLite then gives their rowids to new messages, so the watermark
+	// is valid only while that row is still there. Older checkpoints have no ID.
+	ID string `json:"id,omitempty"`
 	// V2 is the cursor of the 2.x table. Checkpoints from before 2.x support do
 	// not have it. Their file gate must not hide 2.x rows that nobody read.
 	V2 *v2Cursor `json:"v2,omitempty"`
@@ -286,7 +311,7 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 	}
 	var state dbState
 	stateValid := cp != nil && cp.State != "" && json.Unmarshal([]byte(cp.State), &state) == nil && validDBState(state, cp.Watermark)
-	if stateValid && cp.Tool == model.ToolOpenCode && cp.SourcePath == src.Path && state.V2 != nil && state.Files != nil && *state.Files == before {
+	if stateValid && cp.Tool == model.ToolOpenCode && cp.SourcePath == src.Path && state.V2 != nil && (state.ID != "" || cp.Watermark == 0 || state.Legacy) && state.Files != nil && *state.Files == before {
 		return adapter.Observation{}, nil
 	}
 	absolute, err := filepath.Abs(src.Path)
@@ -312,10 +337,11 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 
 	// Both timestamps identify the supported mutable family. A partial modern
 	// schema must not silently fall back to legacy finality assumptions.
-	var anchors, sessionAnchors int
+	var anchors, sessionAnchors, sessionTimes int
 	if err := tx.QueryRowContext(ctx, `SELECT
 		(SELECT COUNT(*) FROM pragma_table_info('message') WHERE name IN ('time_created','time_updated')),
-		(SELECT COUNT(*) FROM pragma_table_info('session') WHERE name IN ('id','directory'))`).Scan(&anchors, &sessionAnchors); err != nil {
+		(SELECT COUNT(*) FROM pragma_table_info('session') WHERE name IN ('id','directory')),
+		(SELECT COUNT(*) FROM pragma_table_info('session') WHERE name IN ('id','time_created'))`).Scan(&anchors, &sessionAnchors, &sessionTimes); err != nil {
 		return adapter.Observation{}, fmt.Errorf("opencode: schema %s: %w", src.Path, err)
 	}
 	if anchors == 1 {
@@ -344,19 +370,36 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 	} else {
 		state = dbState{Legacy: true}
 	}
+	table := "message"
+	if v2Only {
+		table = noMessages
+	}
+	if watermark > 0 && !state.Legacy {
+		var id sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT id FROM `+table+` WHERE rowid = ?`, watermark).Scan(&id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return adapter.Observation{}, fmt.Errorf("opencode: query %s: %w", src.Path, err)
+		}
+		if err != nil || state.ID == "" || id.String != state.ID {
+			// The rows below the watermark can be new ones. Read all rows once;
+			// the event identities keep the stored ones from counting again.
+			watermark = 0
+			state.ID, state.Pending = "", nil
+		}
+	}
 	pendingJSON, _ := json.Marshal(state.Pending)
 	payload := "data"
+	copied := "0"
 	if modern {
 		// User summaries contain patches. Usage needs only their role to
 		// advance the rowid cursor; count collection selects scalars below.
 		payload = `CASE WHEN CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'user'
 			THEN '{"role":"user"}' ELSE data END`
+		if sessionTimes == 2 {
+			copied = `EXISTS (SELECT 1 FROM session s WHERE s.id = m.session_id AND ` + forkCopy + `)`
+		}
 	}
-	table := "message"
-	if v2Only {
-		table = noMessages
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT rowid, id, session_id, `+payload+` FROM `+table+`
+	rows, err := tx.QueryContext(ctx, `SELECT rowid, id, session_id, `+copied+`, `+payload+` FROM `+table+` m
  WHERE rowid > ? OR rowid IN (SELECT value FROM json_each(?)) ORDER BY rowid`, watermark, string(pendingJSON))
 	if err != nil {
 		return adapter.Observation{}, fmt.Errorf("opencode: query %s: %w", src.Path, err)
@@ -365,30 +408,22 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 	var completed, pending []int64
 	consumed := watermark
 	var diagnostics error
-	// readV2 adds the 2.x messages. 2.x does not repair the 1.x tables, so a
-	// damaged 1.x row or part must not hide them.
-	readV2 := func() error {
-		if !v2.present {
-			state.V2 = &v2Cursor{}
-			return nil
-		}
-		events, calls, err := collectV2(ctx, tx, src, v2, &state)
-		obs.Events = append(obs.Events, events...)
-		obs.Activity = append(obs.Activity, calls...)
-		if err != nil {
-			return fmt.Errorf("opencode: 2.x messages %s: %w", src.Path, err)
-		}
-		return nil
-	}
+	// A damaged row can still be repaired in place. It holds the checkpoint, but
+	// it does not hide the other rows.
+	hold := false
+	var damaged int
+	var damage error // the first damaged row
 	for rows.Next() {
 		var rowid int64
 		var id, sessionID, data sql.NullString
-		if err := rows.Scan(&rowid, &id, &sessionID, &data); err != nil {
+		var isCopy bool
+		if err := rows.Scan(&rowid, &id, &sessionID, &isCopy, &data); err != nil {
 			rows.Close()
 			return obs, fmt.Errorf("opencode: scan %s: %w", src.Path, err)
 		}
 		if rowid > consumed {
 			consumed = rowid
+			state.ID = id.String
 		}
 		raw := []byte(data.String)
 		if modern {
@@ -399,12 +434,12 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 				} `json:"time"`
 			}
 			if err := json.Unmarshal(raw, &header); err != nil || (header.Role != "assistant" && header.Role != "user") || strings.TrimSpace(id.String) == "" {
-				rows.Close()
-				err := fmt.Errorf("%w: opencode unclassified message row %d in %s", adapter.ErrSourceFormat, rowid, src.Path)
-				err = errors.Join(err, readV2())
-				return obs, err
+				if damaged++; damage == nil {
+					damage = fmt.Errorf("unclassified row %d", rowid)
+				}
+				continue
 			}
-			if header.Role == "user" {
+			if header.Role == "user" || isCopy {
 				continue
 			}
 			if header.Time.Completed <= 0 {
@@ -414,18 +449,13 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 		}
 		ev, ok, err := buildEvent(raw, id.String, sessionID.String, src.Path)
 		if err != nil && (modern || !errors.Is(err, errInvalidMessage)) {
-			rowErr := fmt.Errorf("opencode message row %d in %s: %w", rowid, src.Path, err)
 			if !errors.Is(err, errInvalidTimestamp) {
-				rowErr = fmt.Errorf("%w: %v", adapter.ErrSourceFormat, rowErr)
+				if damaged++; damage == nil {
+					damage = fmt.Errorf("row %d: %v", rowid, err)
+				}
+				continue
 			}
-			diagnostics = errors.Join(diagnostics, rowErr)
-			// Modern malformed payloads may still be repaired in place. Hold the
-			// checkpoint rather than consume an unclassified record.
-			if modern && !errors.Is(err, errInvalidTimestamp) {
-				rows.Close()
-				diagnostics = errors.Join(diagnostics, readV2())
-				return obs, diagnostics
-			}
+			diagnostics = errors.Join(diagnostics, fmt.Errorf("opencode message row %d in %s: %w", rowid, src.Path, err))
 		}
 		if ok {
 			obs.Events = append(obs.Events, ev)
@@ -437,22 +467,36 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 	if err != nil {
 		return obs, fmt.Errorf("opencode: read %s: %w", src.Path, err)
 	}
+	if damaged > 0 {
+		hold = true
+		diagnostics = errors.Join(diagnostics, fmt.Errorf("%w: opencode %d damaged message rows in %s, first %v", adapter.ErrSourceFormat, damaged, src.Path, damage))
+	}
 	if len(completed) > 0 {
 		obs.Activity, err = collectActivity(ctx, tx, src, obs.Events, completed, modern)
 		if err != nil {
-			diagnostics = errors.Join(diagnostics, fmt.Errorf("opencode: parts %s: %w", src.Path, err), readV2())
-			return obs, diagnostics
+			hold = true
+			diagnostics = errors.Join(diagnostics, fmt.Errorf("opencode: parts %s: %w", src.Path, err))
 		}
 	}
 	if modern && sessionAnchors == 2 {
 		// Summaries update existing user messages after assistant completion.
 		// Read their scalar counts independently of the usage rowid cursor, also
 		// recovering historical counts without replaying token history.
-		obs.CodeChanges, err = collectCodeChanges(ctx, tx)
+		obs.CodeChanges, err = collectCodeChanges(ctx, tx, sessionTimes == 2)
 		diagnostics = errors.Join(diagnostics, err)
 	}
-	if err := readV2(); err != nil {
-		diagnostics = errors.Join(diagnostics, err)
+	if v2.present {
+		events, calls, err := collectV2(ctx, tx, src, v2, &state)
+		obs.Events = append(obs.Events, events...)
+		obs.Activity = append(obs.Activity, calls...)
+		if err != nil {
+			hold = true
+			diagnostics = errors.Join(diagnostics, fmt.Errorf("opencode: 2.x messages %s: %w", src.Path, err))
+		}
+	} else {
+		state.V2 = &v2Cursor{}
+	}
+	if hold {
 		return obs, diagnostics
 	}
 	if err := tx.Commit(); err != nil {
@@ -489,7 +533,8 @@ type toolPart struct {
 }
 
 // collectActivity reads parts of the exact completed message set. The optional
-// legacy part table may be absent; every other read failure holds the cursor.
+// legacy part table may be absent; every other read failure holds the cursor. A
+// damaged part gives an error next to the other calls.
 func collectActivity(ctx context.Context, db *sql.Tx, src adapter.Source, events []model.UsageEvent, completed []int64, modern bool) ([]model.ActivityEvent, error) {
 	var exists bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='part' AND type='table')`).Scan(&exists); err != nil {
@@ -503,11 +548,12 @@ func collectActivity(ctx context.Context, db *sql.Tx, src adapter.Source, events
 	}
 	ids, _ := json.Marshal(completed)
 	rows, err := db.QueryContext(ctx, `
-		SELECT p.message_id, p.id, p.time_created, json_extract(p.data,'$.tool')
+		SELECT p.message_id, p.id, p.time_created, json_valid(p.data) IS NOT 1,
+			CASE WHEN json_valid(p.data) THEN json_extract(p.data,'$.tool') END
 		FROM part p
 		JOIN message m ON m.id = p.message_id
 		WHERE m.rowid IN (SELECT value FROM json_each(?))
-		  AND json_extract(p.data,'$.type') = 'tool'
+		  AND CASE WHEN json_valid(p.data) THEN json_extract(p.data,'$.type') = 'tool' ELSE 1 END
 		ORDER BY p.message_id, p.id`, string(ids))
 	if err != nil {
 		return nil, err
@@ -516,7 +562,7 @@ func collectActivity(ctx context.Context, db *sql.Tx, src adapter.Source, events
 
 	var (
 		parts   []toolPart
-		scanErr error
+		damaged int
 	)
 	for rows.Next() {
 		if ctx.Err() != nil {
@@ -525,10 +571,11 @@ func collectActivity(ctx context.Context, db *sql.Tx, src adapter.Source, events
 		var (
 			msgID, partID sql.NullString
 			created       sql.NullInt64
+			bad           bool
 			name          sql.NullString
 		)
-		if err := rows.Scan(&msgID, &partID, &created, &name); err != nil {
-			scanErr = err
+		if err := rows.Scan(&msgID, &partID, &created, &bad, &name); err != nil || bad {
+			damaged++
 			continue
 		}
 		n := strings.TrimSpace(name.String)
@@ -540,10 +587,14 @@ func collectActivity(ctx context.Context, db *sql.Tx, src adapter.Source, events
 			createdMS: created.Int64, name: n,
 		})
 	}
-	if err := errors.Join(rows.Err(), scanErr); err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return joinActivity(src, events, parts), nil
+	calls := joinActivity(src, events, parts)
+	if damaged > 0 {
+		return calls, fmt.Errorf("%w: %d damaged parts", adapter.ErrSourceFormat, damaged)
+	}
+	return calls, nil
 }
 
 // joinActivity attributes tool calls, ordered by message, to the usage events
@@ -598,10 +649,11 @@ func joinActivity(src adapter.Source, events []model.UsageEvent, parts []toolPar
 
 // collectJSON walks storage/message/**/*.json read-only, parsing each as a
 // message `data` payload. The DB columns are unavailable here, so id/session
-// come from the JSON itself.
+// come from the JSON itself. Messages that a fork copied are not usage (see
+// forkCopy); the session files next to the message tree give the session times.
 func collectJSON(ctx context.Context, src adapter.Source) (adapter.Observation, error) {
-	var events []model.UsageEvent
 	var diagnostics error
+	var events []model.UsageEvent
 	walkErr := filepath.WalkDir(src.Path, func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -623,13 +675,73 @@ func collectJSON(ctx context.Context, src adapter.Source) (adapter.Observation, 
 		if errors.Is(parseErr, errInvalidTimestamp) {
 			diagnostics = errors.Join(diagnostics, fmt.Errorf("opencode message %s: %w", path, parseErr))
 		}
-		if !ok {
-			return nil
+		if ok {
+			events = append(events, ev)
 		}
-		events = append(events, ev)
 		return nil
 	})
-	return adapter.Observation{Events: events}, errors.Join(diagnostics, walkErr)
+	// OpenCode writes the session of a fork before its messages. A session that is
+	// read after the messages is thus known for each of them.
+	created, damaged, sessionErr := jsonSessionTimes(ctx, filepath.Join(filepath.Dir(src.Path), "session"))
+	if ctx.Err() != nil {
+		return adapter.Observation{}, ctx.Err()
+	}
+	events = slices.DeleteFunc(events, func(ev model.UsageEvent) bool {
+		// Without its session, a message can be a copy; a later pass reads it again.
+		unknown := created[ev.SessionID] == 0 && (damaged[ev.SessionID] || damaged[""])
+		return unknown || ev.EventTime.UnixMilli() < created[ev.SessionID]
+	})
+	return adapter.Observation{Events: events}, errors.Join(sessionErr, diagnostics, walkErr)
+}
+
+// jsonSessionTimes reads the creation time of each session from
+// storage/session/<project>/<session>.json. A session without a file has no
+// time, and its messages keep their usage. A file that exists but gives no time
+// is damaged and returns an error. The damaged id is empty if a folder is not
+// readable, because each session without a time can then have its file there.
+func jsonSessionTimes(ctx context.Context, dir string) (created map[string]int64, damaged map[string]bool, diagnostics error) {
+	created, damaged = map[string]int64{}, map[string]bool{}
+	fail := func(id, path string, err error) {
+		if errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		damaged[id] = true
+		diagnostics = errors.Join(diagnostics, fmt.Errorf("opencode session %s: %w", path, err))
+	}
+	walkErr := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			fail("", path, err)
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !adapter.WalkEntryIsFile(d, path) || !strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
+			return nil
+		}
+		id := d.Name()[:len(d.Name())-len(".json")]
+		raw, err := os.ReadFile(path) // read-only
+		if err != nil {
+			fail(id, path, err)
+			return nil
+		}
+		var session struct {
+			ID   string `json:"id"`
+			Time struct {
+				Created int64 `json:"created"`
+			} `json:"time"`
+		}
+		if json.Unmarshal(raw, &session) != nil || session.ID == "" || session.Time.Created <= 0 {
+			fail(id, path, adapter.ErrSourceFormat)
+			return nil
+		}
+		created[session.ID] = session.Time.Created
+		return nil
+	})
+	return created, damaged, errors.Join(diagnostics, walkErr)
 }
 
 // message is the per-message `data` JSON payload (DB column or JSON file).
