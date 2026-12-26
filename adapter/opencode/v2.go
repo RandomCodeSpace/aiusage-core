@@ -35,13 +35,13 @@ const noMessages = `(SELECT 0 AS rowid, '' AS id, '' AS session_id, '' AS data W
 // copies are not new usage. The writer (projectFork) makes the id of a copy from
 // the fork event and the sequence number: msg_<event>_<number>. An own message
 // has no second underscore. Test versions before 2.0.0 gave the copies normal
-// ids. Only a fork without any marked id is therefore compared by time, because
-// the clock can change between an answer and the fork.
+// ids. Only a fork without any marked id is therefore compared by time (see
+// forkCopy), because the clock can change between an answer and the fork.
 const v2ForkCopy = `CASE WHEN s.fork_session_id IS NULL THEN 0
 	WHEN EXISTS (SELECT 1 FROM session_message c WHERE c.session_id = s.id
 		AND rtrim(c.id, '0123456789') GLOB 'msg_?*_')
 	THEN rtrim(m.id, '0123456789') GLOB 'msg_?*_'
-	ELSE m.time_created < s.time_created END`
+	ELSE ` + forkCopy + ` END`
 
 // v2Schema says which of the tables that the 2.x query needs are present.
 type v2Schema struct {
@@ -92,11 +92,12 @@ func collectV2(ctx context.Context, tx *sql.Tx, src adapter.Source, schema v2Sch
 
 	migrated := ""
 	if schema.hasMessage {
+		// 2.x also copies the forks of 1.x, without a value in fork_session_id.
+		// The time shows such a copy only if its message came from 1.x.
 		migrated = `AND NOT EXISTS (SELECT 1 FROM message o WHERE o.id = m.id
-			AND CASE WHEN json_valid(o.data) THEN json_extract(o.data, '$.time.completed') END > 0)`
+			AND (CASE WHEN json_valid(o.data) THEN json_extract(o.data, '$.time.completed') END > 0
+				OR ` + forkCopy + `))`
 	}
-	// 2.x also copies the forks of 1.x, without a value in fork_session_id.
-	migrated += ` AND (s.fork_session_id IS NOT NULL OR NOT ` + forkCopy + `)`
 	pending, _ := json.Marshal(cursor.Pending)
 	// The payload is the 1.x shape that buildEvent reads. A compaction row holds
 	// the usage of the summary request; a failed one has no model. A row that is
