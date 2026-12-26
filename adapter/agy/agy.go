@@ -1,4 +1,24 @@
-// Package agy implements an AGGREGATE adapter for the Antigravity CLI.
+// Package agy implements an adapter for the Antigravity CLI.
+//
+// It reads two surfaces. The conversation transcripts that the CLI writes itself
+// give one usage event per model call, from version 1.6.4 on; see transcript.go.
+// Print-mode streams that a user captured give one cumulative snapshot per
+// conversation, less the calls that its transcript reports. The CLI writes the
+// transcript record of a call before it prints the stream result, so the
+// transcript is there first in normal use.
+//
+// ONE CONVERSATION CAN STILL COUNT TWICE when the two surfaces never meet. The
+// ledger keys them differently, and an adapter cannot see what another source
+// stored:
+//
+//   - a pass stores a stream while no transcript exists in any root, and the
+//     transcript appears later, for example from a backup;
+//   - a pass stores a transcript, then the transcript or records in it are
+//     removed, and the stream is new or changes after that;
+//   - a release without transcript support stored a stream of CLI 1.6.4 or later.
+//     Its transcript then counts one time more after the upgrade.
+//
+// A capture outside of the data roots avoids all three.
 //
 // Antigravity 1.1.22 reports authoritative cumulative conversation usage in
 // print-mode stream JSON result records. The terminal step_update for the same
@@ -19,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -57,7 +78,11 @@ type streamUsageRecord struct {
 type streamRecord struct {
 	Event          string `json:"event"`
 	ConversationID string `json:"conversation_id"`
-	Init           *struct {
+	StepUpdate     *struct {
+		ConversationID string `json:"conversation_id"`
+		StepIndex      int64  `json:"step_index"`
+	} `json:"step_update"`
+	Init *struct {
 		Model string `json:"model"`
 	} `json:"init"`
 	Result *struct {
@@ -70,9 +95,42 @@ type streamRecord struct {
 
 type streamReadResult struct {
 	Snapshots []model.AggregateSnapshot
+	// LastStep is the last step before the newest result of each conversation.
+	LastStep  map[string]int64
 	Skipped   int
 	ScanErr   error
 	FormatErr error
+}
+
+// stateVersion marks a checkpoint of an adapter that reads transcripts and keeps
+// cache reads apart. A checkpoint without it hides usage that the older adapter
+// did not find, so the file is read once more.
+const stateVersion = 1
+
+// sourceState is SourceCheckpoint.State.
+type sourceState struct {
+	Version int `json:"version"`
+}
+
+func checkpoint(src adapter.Source, size, mtimeNS int64) *model.SourceCheckpoint {
+	raw, _ := json.Marshal(sourceState{Version: stateVersion})
+	return &model.SourceCheckpoint{
+		Tool: model.ToolAgy, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS, State: string(raw),
+	}
+}
+
+// metaRoots carries every discovered root, one per line. A capture in one root
+// can repeat a transcript in another.
+const metaRoots = "roots"
+
+func sourceRoots(src adapter.Source) []string {
+	if v := src.Meta[metaRoots]; v != "" {
+		return strings.Split(v, "\n")
+	}
+	if v := src.Meta["root"]; v != "" {
+		return []string{v}
+	}
+	return nil
 }
 
 // candidateDirs are the Antigravity data roots, relative to the user's home,
@@ -134,6 +192,7 @@ func (a Adapter) roots(cfg adapter.DiscoverConfig) []string {
 func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
 	seen := make(map[string]struct{})
 	var srcs []adapter.Source
+	var roots []string
 	for _, root := range a.roots(cfg) {
 		if root == "" || !adapter.IsDir(root) {
 			continue
@@ -145,6 +204,9 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 		if resolved, err := filepath.EvalSymlinks(root); err == nil {
 			root = resolved
 		}
+		roots = append(roots, root)
+	}
+	for _, root := range roots {
 		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -153,6 +215,9 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 				return nil // skip unreadable entries, keep walking
 			}
 			if d.IsDir() {
+				if isTranscriptChunks(path) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if !geminishape.HasUsageExt(path) {
@@ -165,12 +230,16 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 				return nil
 			}
 			seen[path] = struct{}{}
+			class := model.Aggregate
+			if transcriptConversation(path) != "" {
+				class = model.EventLevel
+			}
 			srcs = append(srcs, adapter.Source{
 				Tool:  model.ToolAgy,
-				Class: model.Aggregate,
+				Class: class,
 				Path:  path,
 				Label: "Antigravity turns: " + path,
-				Meta:  map[string]string{"root": root},
+				Meta:  map[string]string{"root": root, metaRoots: strings.Join(roots, "\n")},
 			})
 			return nil
 		})
@@ -195,7 +264,14 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 	}
 	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
 	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS {
-		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
+		var state sourceState
+		if json.Unmarshal([]byte(cp.State), &state) == nil && state.Version == stateVersion {
+			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
+		}
+	}
+
+	if conversation := transcriptConversation(src.Path); conversation != "" {
+		return collectTranscript(src, conversation, size, mtimeNS)
 	}
 
 	now := time.Now().UTC()
@@ -217,9 +293,7 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 		// The read completed (skipped lines are permanently unparseable, not
 		// partial), so the checkpoint may advance. A scan abort withholds it:
 		// the unread remainder must be re-read next cycle.
-		obs.Checkpoint = &model.SourceCheckpoint{
-			Tool: model.ToolAgy, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
-		}
+		obs.Checkpoint = checkpoint(src, size, mtimeNS)
 	}
 	switch {
 	case res.ScanErr != nil && res.Skipped > 0:
@@ -273,14 +347,23 @@ func collectStreamFile(src adapter.Source, size, mtimeNS int64, now time.Time) (
 		return adapter.Observation{}, fmt.Errorf("agy: read %s: %w", src.Path, err)
 	}
 
-	obs := adapter.Observation{Snapshots: res.Snapshots}
-	if res.ScanErr == nil && res.FormatErr == nil {
-		obs.Checkpoint = &model.SourceCheckpoint{
-			Tool: model.ToolAgy, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
+	var obs adapter.Observation
+	var readErrs []error
+	for _, s := range res.Snapshots {
+		rest, ok, err := subtractTranscripts(s, sourceRoots(src), res.LastStep[s.SessionID])
+		if err != nil {
+			// Unknown coverage: hold this conversation back rather than count twice.
+			readErrs = append(readErrs, fmt.Errorf("agy: read transcript of %s: %w", s.SessionID, err))
+			continue
+		}
+		if ok {
+			obs.Snapshots = append(obs.Snapshots, rest)
 		}
 	}
+	if res.ScanErr == nil && res.FormatErr == nil && len(readErrs) == 0 {
+		obs.Checkpoint = checkpoint(src, size, mtimeNS)
+	}
 
-	var readErrs []error
 	if res.FormatErr != nil {
 		readErrs = append(readErrs, fmt.Errorf("agy: incompatible stream %s: %w", src.Path, res.FormatErr))
 	}
@@ -302,7 +385,8 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 
 	models := make(map[string]string)
 	latest := make(map[string]model.AggregateSnapshot)
-	var out streamReadResult
+	steps := make(map[string]int64)
+	out := streamReadResult{LastStep: make(map[string]int64)}
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64<<10), maxStreamRecordBytes)
 	for scanner.Scan() {
@@ -325,6 +409,9 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 		case "step_update":
 			// Its usage is the current step only. The result record below is the
 			// authoritative cumulative conversation counter.
+			if rec.StepUpdate != nil {
+				steps[rec.StepUpdate.ConversationID] = max(steps[rec.StepUpdate.ConversationID], rec.StepUpdate.StepIndex)
+			}
 		case "result":
 			if rec.Result == nil || rec.Result.ConversationID == "" || rec.Result.Status == "" || rec.Result.NumTurns <= 0 {
 				out.FormatErr = errors.Join(out.FormatErr, streamFormatError("result record missing conversation_id, status, or num_turns"))
@@ -346,6 +433,10 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 				out.FormatErr = errors.Join(out.FormatErr, err)
 				continue
 			}
+			out.LastStep[rec.Result.ConversationID] = math.MaxInt64
+			if step, ok := steps[rec.Result.ConversationID]; ok {
+				out.LastStep[rec.Result.ConversationID] = step
+			}
 			raw, _ := json.Marshal(struct {
 				Model    string      `json:"model"`
 				NumTurns int64       `json:"num_turns"`
@@ -359,11 +450,11 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 				SessionID:       rec.Result.ConversationID,
 				Project:         metaProject,
 				ObservedTime:    now,
-				InputTokens:     u.InputTokens - u.CacheReadTokens,
+				InputTokens:     u.InputTokens,
 				OutputTokens:    u.OutputTokens,
 				CacheReadTokens: u.CacheReadTokens,
 				ReasoningTokens: u.ThinkingTokens,
-				TotalTokens:     u.TotalTokens,
+				TotalTokens:     u.TotalTokens + u.CacheReadTokens,
 				SourcePath:      path,
 				Raw:             string(raw),
 			}
@@ -389,6 +480,10 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 	return out, nil
 }
 
+// normalizeStreamUsage validates one cumulative usage object. input_tokens holds
+// the uncached input only, and total_tokens is input + output without the cache
+// reads. The 1.6.4 capture proves it: one call reports input 2,777 beside
+// cache_read 11,903. Cache reads can therefore be larger than the input.
 func normalizeStreamUsage(raw *streamUsageRecord) (streamUsage, error) {
 	if raw.InputTokens == nil || raw.OutputTokens == nil || raw.ThinkingTokens == nil || raw.CacheReadTokens == nil || raw.TotalTokens == nil {
 		return streamUsage{}, streamFormatError("usage is missing a required token counter")
@@ -408,9 +503,6 @@ func normalizeStreamUsage(raw *streamUsageRecord) (streamUsage, error) {
 	}
 	if u.ThinkingTokens > u.OutputTokens {
 		return streamUsage{}, streamFormatError("usage thinking_tokens exceeds output_tokens")
-	}
-	if u.CacheReadTokens > u.InputTokens {
-		return streamUsage{}, streamFormatError("usage cache_read_tokens exceeds input_tokens")
 	}
 	return u, nil
 }

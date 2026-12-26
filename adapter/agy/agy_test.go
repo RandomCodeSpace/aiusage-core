@@ -128,7 +128,7 @@ not-json
 	if err == nil || !strings.Contains(err.Error(), "1 unparseable record") {
 		t.Fatalf("error = %v, want poison-record report", err)
 	}
-	if len(obs.Snapshots) != 1 || obs.Snapshots[0].TotalTokens != 14 {
+	if len(obs.Snapshots) != 1 || obs.Snapshots[0].TotalTokens != 16 {
 		t.Fatalf("valid snapshot was lost: %+v", obs.Snapshots)
 	}
 	if obs.Checkpoint == nil {

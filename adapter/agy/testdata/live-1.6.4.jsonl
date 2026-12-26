@@ -1,0 +1,11 @@
+{"event":"init","conversation_id":"99999999-1640-4000-8000-000000000001","init":{"model":"gemini-4-hydrogen-high"}}
+{"event":"step_update","step_update":{"conversation_id":"99999999-1640-4000-8000-000000000001","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"99999999-1640-4000-8000-000000000001","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"redacted"}}
+{"event":"step_update","step_update":{"conversation_id":"99999999-1640-4000-8000-000000000001","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"redacted","duration_seconds":0,"usage":{"input_tokens":13960,"output_tokens":503,"thinking_tokens":499,"cache_read_tokens":0,"total_tokens":14463}}}
+{"event":"result","result":{"conversation_id":"99999999-1640-4000-8000-000000000001","status":"SUCCESS","response":"redacted","duration_seconds":0,"num_turns":1,"usage":{"input_tokens":13960,"output_tokens":503,"thinking_tokens":499,"cache_read_tokens":0,"total_tokens":14463}}}
+{"event":"init","conversation_id":"99999999-1640-4000-8000-000000000001","init":{"model":"gemini-4-hydrogen-high"}}
+{"event":"step_update","step_update":{"conversation_id":"99999999-1640-4000-8000-000000000001","step_index":2,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"99999999-1640-4000-8000-000000000001","step_index":3,"state":"DONE","step_type":"system_message","duration_seconds":0}}
+{"event":"step_update","step_update":{"conversation_id":"99999999-1640-4000-8000-000000000001","step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"redacted"}}
+{"event":"step_update","step_update":{"conversation_id":"99999999-1640-4000-8000-000000000001","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"redacted","duration_seconds":0,"usage":{"input_tokens":2777,"output_tokens":27,"thinking_tokens":23,"cache_read_tokens":11903,"total_tokens":2804}}}
+{"event":"result","result":{"conversation_id":"99999999-1640-4000-8000-000000000001","status":"SUCCESS","response":"redacted","duration_seconds":0,"num_turns":2,"usage":{"input_tokens":16737,"output_tokens":530,"thinking_tokens":522,"cache_read_tokens":11903,"total_tokens":17267}}}
