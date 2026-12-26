@@ -1,14 +1,18 @@
 package opencode
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
 	"github.com/RandomCodeSpace/aiusage-core/model"
+	"github.com/RandomCodeSpace/aiusage-core/pricing"
+	"github.com/RandomCodeSpace/aiusage-core/store"
 )
 
 func v2DB(t *testing.T) (*sql.DB, adapter.Source) {
@@ -146,4 +150,130 @@ func TestV2CallIdentityIsStableAcrossPartForms(t *testing.T) {
 		inline[0].Kind != model.ActivityTool || !reflect.DeepEqual(inline, split) {
 		t.Fatalf("inline = %+v\nsplit = %+v", inline, split)
 	}
+}
+
+const goodV2 = `{"time":{"created":10,"completed":11},"model":{"id":"x"},"tokens":{"input":7}}`
+
+// One damaged row or part must not hide the usage of the other messages. The
+// error stays visible and the checkpoint does not move, so that a later pass
+// reads the row again after a repair.
+func TestV2DamagedRowKeepsValidNeighbors(t *testing.T) {
+	const parts = `CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, data TEXT)`
+	const v1 = `CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+		CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT)`
+	call := strings.TrimSuffix(goodV2, "}") + `,"content":[{"type":"tool","id":"call","name":"shell"}]}`
+	for name, damage := range map[string][]string{
+		"message JSON":    {`INSERT INTO session_message VALUES ('b', 's', 'assistant', 10, '{')`},
+		"compaction JSON": {`INSERT INTO session_message VALUES ('b', 's', 'compaction', 10, '')`},
+		"token type": {`INSERT INTO session_message VALUES ('b', 's', 'assistant', 10,
+			'{"time":{"created":10,"completed":11},"model":{"id":"x"},"tokens":{"input":"bad"}}')`},
+		"creation time": {`INSERT INTO session_message VALUES ('b', 's', 'assistant', 10,
+			'{"time":{"completed":11},"model":{"id":"x"},"tokens":{"input":7}}')`},
+		"inline part": {`INSERT INTO session_message VALUES ('b', 's', 'assistant', 10,
+			'{"time":{"created":10,"completed":11},"content":["bad"]}')`},
+		"separate part": {parts, `INSERT INTO session_message VALUES ('b', 's', 'assistant', 10, '{"time":{"created":10,"completed":11}}')`,
+			`INSERT INTO session_part VALUES ('b', 0, 'tool', 'call', 10, '{')`},
+		"1.x message": {v1, `INSERT INTO message VALUES ('c', 's', 10, 10, '{')`},
+		"1.x tokens": {v1, `INSERT INTO message VALUES ('b', 's', 10, 10,
+			'{"role":"assistant","time":{"created":10,"completed":11},"tokens":"bad"}')`},
+		"1.x part": {v1, `INSERT INTO message VALUES ('b', 's', 10, 10, '{"role":"assistant","time":{"created":10,"completed":11}}')`,
+			`INSERT INTO part VALUES ('p', 'b', 10, '{')`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, src := v2DB(t)
+			execSource(t, db, `INSERT INTO session_message VALUES ('a', 's', 'assistant', 10, ?)`, call)
+			first := incremental(t, src, nil)
+			for _, query := range damage {
+				execSource(t, db, query)
+			}
+			execSource(t, db, `INSERT INTO session_message VALUES ('c', 's', 'assistant', 10, ?)`, call)
+			for _, pass := range []struct {
+				cp   *model.SourceCheckpoint
+				want map[string]int64
+			}{{nil, map[string]int64{"a": 7, "c": 7}}, {first.Checkpoint, map[string]int64{"c": 7}}} {
+				obs, err := (Adapter{}).CollectIncremental(context.Background(), src, pass.cp)
+				if err == nil || obs.Checkpoint != nil {
+					t.Fatalf("damaged row: checkpoint %+v, error %v", obs.Checkpoint, err)
+				}
+				if got := totals(obs); !reflect.DeepEqual(got, pass.want) || len(obs.Events) != len(pass.want) || len(obs.Activity) != len(pass.want) {
+					t.Fatalf("valid neighbors = %v with %d calls, want %v", got, len(obs.Activity), pass.want)
+				}
+			}
+			switch {
+			case strings.HasPrefix(name, "1.x"):
+				execSource(t, db, `DELETE FROM message; DELETE FROM part`)
+			case name == "separate part":
+				execSource(t, db, `DELETE FROM session_part`)
+			}
+			execSource(t, db, `DELETE FROM session_message WHERE id='b'`)
+			execSource(t, db, `INSERT INTO session_message VALUES ('b', 's', 'assistant', 10, ?)`, goodV2)
+			repaired := incremental(t, src, first.Checkpoint)
+			if got := totals(repaired); repaired.Checkpoint == nil || !reflect.DeepEqual(got, map[string]int64{"b": 7, "c": 7}) {
+				t.Fatalf("after the repair = %v, checkpoint %+v", got, repaired.Checkpoint)
+			}
+		})
+	}
+}
+
+// The clock of the computer can change between an answer and a fork. The writer
+// marks a copy in its id, so the creation times do not decide.
+func TestV2ForkCopiesDoNotDependOnTheClock(t *testing.T) {
+	fixture, err := os.ReadFile("testdata/live-2.6.7-sessions.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, created := range map[string]int64{"clock back": 1, "clock forward": 1 << 42} {
+		t.Run(name, func(t *testing.T) {
+			db, src := v2DB(t)
+			execSource(t, db, `DROP TABLE session_v2; DROP TABLE session_message`)
+			execSource(t, db, string(fixture))
+			want := totals(incremental(t, src, nil))
+			execSource(t, db, `UPDATE session_v2 SET time_created=? WHERE fork_session_id IS NOT NULL`, created)
+			if got := totals(incremental(t, src, nil)); len(want) != 7 || !reflect.DeepEqual(got, want) {
+				t.Fatalf("usage = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// A test version before 2.0.0 gave the copies normal ids. Only the creation time
+// shows them.
+func TestV2ForkCopiesWithoutMarkedIDsUseTheTime(t *testing.T) {
+	db, src := v2DB(t)
+	execSource(t, db, `INSERT INTO session_v2 VALUES ('fork', 's', '/workspace/project', 20)`)
+	execSource(t, db, `INSERT INTO session_message VALUES ('msg_a', 's', 'assistant', 10, ?)`, goodV2)
+	execSource(t, db, `INSERT INTO session_message VALUES ('msg_b', 'fork', 'assistant', 10, ?)`, goodV2)
+	execSource(t, db, `INSERT INTO session_message VALUES ('msg_fork_notice_ses_1f', 'fork', 'synthetic', 20, '{}')`)
+	execSource(t, db, `INSERT INTO session_message VALUES ('msg_c', 'fork', 'assistant', 30, ?)`, goodV2)
+	if got := totals(incremental(t, src, nil)); !reflect.DeepEqual(got, map[string]int64{"msg_a": 7, "msg_c": 7}) {
+		t.Fatalf("usage = %v", got)
+	}
+}
+
+// 2.x stores the counters of a failed compaction, but not its model. The usage
+// counts once with an empty model, and no price list gives it a cost.
+func TestV2FailedCompactionCountsWithoutModel(t *testing.T) {
+	db, src := v2DB(t)
+	src.Tool = model.ToolOpenCode
+	execSource(t, db, `INSERT INTO session_message VALUES ('c', 's', 'compaction', 1, '{"time":{"created":1},"status":"failed","reason":"auto","cost":0,
+		"tokens":{"input":7,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}')`)
+	execSource(t, db, `INSERT INTO session_message VALUES ('none', 's', 'compaction', 1, '{"time":{"created":1},"status":"failed","reason":"auto"}')`)
+	obs := incremental(t, src, nil)
+	if len(obs.Events) != 1 {
+		t.Fatalf("events = %+v", obs.Events)
+	}
+	e := obs.Events[0]
+	if e.MessageID != "c" || e.Model != "" || e.Provider != "" || e.TotalTokens != 9 || e.CostMicroUSD != nil {
+		t.Fatalf("failed compaction = %+v", e)
+	}
+	if cost, source, ok := pricing.New(pricing.Options{}).PriceEvent(e); ok {
+		t.Fatalf("price = %d from %q", cost, source)
+	}
+	ledger, err := store.Open(filepath.Join(t.TempDir(), "ledger.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	applyObservation(t, ledger, obs, 1, 0)
+	applyObservation(t, ledger, incremental(t, src, nil), 0, 0)
 }

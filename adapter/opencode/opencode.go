@@ -365,6 +365,21 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 	var completed, pending []int64
 	consumed := watermark
 	var diagnostics error
+	// readV2 adds the 2.x messages. 2.x does not repair the 1.x tables, so a
+	// damaged 1.x row or part must not hide them.
+	readV2 := func() error {
+		if !v2.present {
+			state.V2 = &v2Cursor{}
+			return nil
+		}
+		events, calls, err := collectV2(ctx, tx, src, v2, &state)
+		obs.Events = append(obs.Events, events...)
+		obs.Activity = append(obs.Activity, calls...)
+		if err != nil {
+			return fmt.Errorf("opencode: 2.x messages %s: %w", src.Path, err)
+		}
+		return nil
+	}
 	for rows.Next() {
 		var rowid int64
 		var id, sessionID, data sql.NullString
@@ -385,7 +400,9 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 			}
 			if err := json.Unmarshal(raw, &header); err != nil || (header.Role != "assistant" && header.Role != "user") || strings.TrimSpace(id.String) == "" {
 				rows.Close()
-				return obs, fmt.Errorf("%w: opencode unclassified message row %d in %s", adapter.ErrSourceFormat, rowid, src.Path)
+				err := fmt.Errorf("%w: opencode unclassified message row %d in %s", adapter.ErrSourceFormat, rowid, src.Path)
+				err = errors.Join(err, readV2())
+				return obs, err
 			}
 			if header.Role == "user" {
 				continue
@@ -406,6 +423,7 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 			// checkpoint rather than consume an unclassified record.
 			if modern && !errors.Is(err, errInvalidTimestamp) {
 				rows.Close()
+				diagnostics = errors.Join(diagnostics, readV2())
 				return obs, diagnostics
 			}
 		}
@@ -422,7 +440,8 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 	if len(completed) > 0 {
 		obs.Activity, err = collectActivity(ctx, tx, src, obs.Events, completed, modern)
 		if err != nil {
-			return obs, errors.Join(diagnostics, fmt.Errorf("opencode: parts %s: %w", src.Path, err))
+			diagnostics = errors.Join(diagnostics, fmt.Errorf("opencode: parts %s: %w", src.Path, err), readV2())
+			return obs, diagnostics
 		}
 	}
 	if modern && sessionAnchors == 2 {
@@ -432,15 +451,9 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 		obs.CodeChanges, err = collectCodeChanges(ctx, tx)
 		diagnostics = errors.Join(diagnostics, err)
 	}
-	if v2.present {
-		events, calls, err := collectV2(ctx, tx, src, v2, &state)
-		if err != nil {
-			return obs, errors.Join(diagnostics, fmt.Errorf("opencode: 2.x messages %s: %w", src.Path, err))
-		}
-		obs.Events = append(obs.Events, events...)
-		obs.Activity = append(obs.Activity, calls...)
-	} else {
-		state.V2 = &v2Cursor{}
+	if err := readV2(); err != nil {
+		diagnostics = errors.Join(diagnostics, err)
+		return obs, diagnostics
 	}
 	if err := tx.Commit(); err != nil {
 		return obs, errors.Join(diagnostics, fmt.Errorf("opencode: snapshot %s: %w", src.Path, err))
@@ -651,6 +664,12 @@ type message struct {
 // id is empty, or every token component is zero. Nonzero usage also requires
 // a positive creation timestamp; malformed fields return a diagnostic.
 func buildEvent(raw []byte, dbID, dbSession, srcPath string) (model.UsageEvent, bool, error) {
+	return buildUsage(raw, dbID, dbSession, srcPath, true)
+}
+
+// buildUsage is buildEvent with a choice: without needModel, a payload that has
+// tokens but no model gives an event with an empty model.
+func buildUsage(raw []byte, dbID, dbSession, srcPath string, needModel bool) (model.UsageEvent, bool, error) {
 	var m message
 	if err := json.Unmarshal(raw, &m); err != nil {
 		var fieldErr *json.UnmarshalTypeError
@@ -661,7 +680,7 @@ func buildEvent(raw []byte, dbID, dbSession, srcPath string) (model.UsageEvent, 
 	}
 
 	mdl := strings.TrimSpace(m.ModelID)
-	if mdl == "" {
+	if mdl == "" && needModel {
 		return model.UsageEvent{}, false, nil // require non-empty modelID
 	}
 
