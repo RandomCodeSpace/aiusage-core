@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
@@ -98,5 +100,66 @@ func TestForkedSubagentSkipsInheritedUsage(t *testing.T) {
 	// Without an agent message the end of the history is unknown: keep it.
 	if got := collectParts(t, inherited, []string{tokenCount(4, 300, 0, 0, 30, 660)}); fmt.Sprint(totals(got)) != "[110 220 330]" {
 		t.Fatalf("no boundary totals = %v", totals(got))
+	}
+}
+
+// Codex rewrites an old sub-agent rollout: it drops the part before the newest
+// compaction and sets each time to the time of the session.
+func TestMigratedRolloutDoesNotCountAgain(t *testing.T) {
+	meta := `{"timestamp":"2026-09-01T00:00:00Z","type":"session_meta","payload":{"id":"a","source":{"subagent":{}}}}`
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	collect := func(cp *model.SourceCheckpoint, lines ...string) adapter.Observation {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		obs, err := Adapter{}.CollectIncremental(context.Background(), adapter.Source{Path: path}, cp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return obs
+	}
+	before := collect(nil, meta, tokenCount(1, 100, 0, 0, 10, 110), tokenCount(2, 200, 0, 0, 10, 320), tokenCount(3, 300, 0, 0, 10, 630))
+	if fmt.Sprint(totals(before.Events)) != "[110 210 310]" {
+		t.Fatalf("before = %v", totals(before.Events))
+	}
+	// The last record is new: a resumed agent wrote it after the migration.
+	migrated := []string{meta, tokenCount(0, 200, 0, 0, 10, 320), tokenCount(0, 300, 0, 0, 10, 630), tokenCount(9, 400, 0, 0, 10, 1040)}
+	if got := totals(collect(before.Checkpoint, migrated...).Events); fmt.Sprint(got) != "[410]" {
+		t.Fatalf("after the migration = %v", got)
+	}
+	// Without a checkpoint nobody read the file, so all of it is new.
+	if got := totals(collect(nil, migrated...).Events); fmt.Sprint(got) != "[210 310 410]" {
+		t.Fatalf("first read = %v", got)
+	}
+}
+
+func TestDamagedRolloutHasLimits(t *testing.T) {
+	defer func(r int, d int64) { maxRecord, maxDecoded = r, d }(maxRecord, maxDecoded)
+	maxRecord = 1 << 20
+	first, second := tokenCount(1, 100, 0, 0, 10, 110), tokenCount(2, 200, 0, 0, 10, 320)
+	body := first + "\n" + strings.Repeat("x", 3<<20) + "\n" + second + "\n"
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	for name, content := range map[string][]byte{"rollout.jsonl": []byte(body), "rollout.jsonl.zst": enc.EncodeAll([]byte(body), nil)} {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+		// The long record is reported and does not hide the record after it.
+		maxDecoded = 1 << 30
+		obs, err := Adapter{}.Collect(context.Background(), adapter.Source{Path: path})
+		if err == nil || fmt.Sprint(totals(obs.Events)) != "[110 210]" {
+			t.Fatalf("%s = %v, %v", name, totals(obs.Events), err)
+		}
+		// A file above the limit gives no checkpoint, so the loss stays visible.
+		maxDecoded = 1 << 20
+		obs, err = Adapter{}.Collect(context.Background(), adapter.Source{Path: path})
+		if strings.HasSuffix(name, ".zst") && (err == nil || obs.Checkpoint != nil) {
+			t.Fatalf("limit: checkpoint %v, error %v", obs.Checkpoint, err)
+		}
 	}
 }

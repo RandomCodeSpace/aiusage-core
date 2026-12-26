@@ -14,6 +14,10 @@
 // total, one that carries only total_tokens (the context estimate after a
 // compaction), and the parent history that a forked sub-agent rollout repeats.
 // A compaction request has no token_count; its usage is on the compacted record.
+//
+// Codex 0.149 and later migrates old sub-agent rollouts and drops the part before
+// the newest compaction. Forked children can still hold copies of these requests.
+// They stay uncounted: no file says that a ledger did not read the original.
 package codex
 
 import (
@@ -43,6 +47,13 @@ const (
 	extRollout   = ".jsonl"
 	// Codex compresses a rollout that it did not change for seven days.
 	extCompressed = ".zst"
+)
+
+// Limits for damaged input. Codex refuses to migrate a record above 16 MiB. These
+// are variables for the tests only.
+var (
+	maxRecord  = 64 << 20
+	maxDecoded = int64(4 << 30)
 )
 
 // HomeEnv names the environment variable that moves the Codex home, and with it
@@ -255,6 +266,9 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		start        int64
 		replayBefore int64
 		state        ckptState
+		// counted is the cumulative total that this file gave before it was
+		// written again. See isMigrated.
+		counted int64
 	)
 	if cp != nil {
 		if cp.Size == size && cp.MTimeNS == mtimeNS {
@@ -262,12 +276,17 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		}
 		// Tail-read only on pure growth. A shrink or same-size change means
 		// unknown history: restart from zero with a fresh baseline.
-		if size > cp.Size && cp.Offset >= 0 && cp.Offset <= size && !strings.HasSuffix(src.Path, extCompressed) {
+		if size > cp.Size && cp.Offset >= 0 && cp.Offset <= size && !strings.HasSuffix(src.Path, extCompressed) && endsLine(f, cp.Offset) {
 			start = cp.Offset
 			if cp.State != "" {
 				if err := json.Unmarshal([]byte(cp.State), &state); err != nil {
 					start, state = 0, ckptState{}
 				}
+			}
+		} else if cp.State != "" {
+			var old ckptState
+			if json.Unmarshal([]byte(cp.State), &old) == nil {
+				counted = old.Total
 			}
 		}
 	}
@@ -286,13 +305,15 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 	}
 
 	var input io.Reader = f
+	limit := &io.LimitedReader{N: 1}
 	if strings.HasSuffix(strings.ToLower(src.Path), extCompressed) {
 		dec, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
 		if err != nil {
 			return adapter.Observation{}, fmt.Errorf("codex: open %s: %w", src.Path, err)
 		}
 		defer dec.Close()
-		input = dec
+		limit.R, limit.N = dec, maxDecoded
+		input = limit
 	}
 
 	mtime := fi.ModTime().UTC()
@@ -314,6 +335,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		// and counted if the file has no such end.
 		inherited = state.Inherited
 		held      []model.UsageEvent
+		head      time.Time // time of the first record
 	)
 
 	var diagnostics error
@@ -323,13 +345,30 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		if ctx.Err() != nil {
 			return adapter.Observation{Events: events, Activity: activity}, ctx.Err()
 		}
-		raw, rerr := r.ReadBytes('\n')
+		raw, length, rerr := readRecord(r)
 		terminated := rerr == nil
+		if rerr == io.EOF && limit.N <= 0 {
+			rerr = fmt.Errorf("decompressed rollout exceeds %d bytes", maxDecoded)
+		}
 		if rerr != nil && rerr != io.EOF {
 			return adapter.Observation{Events: events, Activity: activity}, fmt.Errorf("codex: read %s: %w", src.Path, rerr)
 		}
-		if consumed == 0 && isForkedSubagent(raw) {
-			inherited = true
+		if length > int64(maxRecord) {
+			if !terminated {
+				break
+			}
+			nonempty = true
+			diagnostics = errors.Join(diagnostics, fmt.Errorf("codex: %s offset %d: record of %d bytes is too long", src.Path, consumed, length))
+			consumed += length
+			continue
+		}
+		if consumed == 0 {
+			if isForkedSubagent(raw) {
+				inherited = true
+			}
+			if counted > 0 {
+				head = recordTime(raw)
+			}
 		}
 		if inherited && bytes.Contains(raw, markerAgentStart) {
 			if typ, err := recordType(raw); err == nil && typ == "inter_agent_communication_metadata" {
@@ -375,7 +414,8 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 						diagnostics = errors.Join(diagnostics, fmt.Errorf("codex: %s offset %d: %w", src.Path, consumed, err))
 					} else if lineIsInteresting(raw) {
 						if ev, ok := parseUsageLine(line, usage, mtime, session, src.Path, &curModel, &prevTotal, &last, &havePrev); ok {
-							if consumed >= replayBefore {
+							known := prevTotal.total <= counted && isMigrated(line, ev, head)
+							if consumed >= replayBefore && !known {
 								if inherited {
 									held = append(held, ev)
 								} else {
@@ -392,7 +432,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 			}
 		}
 		if terminated {
-			consumed += int64(len(raw))
+			consumed += length
 			continue
 		}
 		// Complete-but-unterminated final line: its events were emitted, but
@@ -430,6 +470,58 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 			Size: size, MTimeNS: mtimeNS, Offset: consumed, State: string(newState),
 		},
 	}, diagnostics
+}
+
+// readRecord returns the next line and its length. It reads a line above maxRecord
+// to its end but does not keep it.
+func readRecord(r *bufio.Reader) (raw []byte, length int64, err error) {
+	for {
+		part, err := r.ReadSlice('\n')
+		length += int64(len(part))
+		if length <= int64(maxRecord) {
+			raw = append(raw, part...)
+		} else {
+			raw = nil
+		}
+		if err != bufio.ErrBufferFull {
+			return raw, length, err
+		}
+	}
+}
+
+// endsLine reports whether offset follows a complete line. A stored offset always
+// does, unless Codex wrote the file again.
+func endsLine(f io.ReadSeeker, offset int64) bool {
+	if offset == 0 {
+		return true
+	}
+	var b [1]byte
+	if _, err := f.Seek(offset-1, io.SeekStart); err != nil {
+		return false
+	}
+	_, err := io.ReadFull(f, b[:])
+	_, back := f.Seek(0, io.SeekStart)
+	return err == nil && back == nil && b[0] == '\n'
+}
+
+// isMigrated reports whether Codex wrote this token_count again when it moved an
+// old sub-agent rollout to its paginated format. The migration keeps only the part
+// after the newest compaction and gives each record the time of the session. The
+// time is a part of the dedup key, so the ledger cannot see that it has the
+// request. The cumulative total does not change and shows it.
+func isMigrated(line map[string]json.RawMessage, ev model.UsageEvent, head time.Time) bool {
+	return !head.IsZero() && ev.EventTime.Equal(head) && typeOf(line["type"]) == "event_msg"
+}
+
+// recordTime returns the time of a raw record, or zero.
+func recordTime(raw []byte) time.Time {
+	var rec struct {
+		Timestamp time.Time `json:"timestamp"`
+	}
+	if json.Unmarshal(raw, &rec) != nil {
+		return time.Time{}
+	}
+	return rec.Timestamp
 }
 
 // isForkedSubagent reports whether a first line starts a sub-agent rollout that
