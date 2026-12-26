@@ -3,7 +3,25 @@
 // It reads two surfaces. The conversation transcripts that the CLI writes itself
 // give one usage event per model call, from version 1.6.4 on; see transcript.go.
 // Print-mode streams that a user captured give one cumulative snapshot per
-// conversation, unless its transcript already reports the calls.
+// conversation, less the calls that its transcript reports. The CLI writes the
+// transcript record of a call before it prints the stream result, so the
+// transcript is there first in normal use.
+//
+// ONE CONVERSATION CAN STILL COUNT TWICE when the two surfaces never meet. The
+// ledger keys them differently, and an adapter cannot see what another source
+// stored:
+//
+//   - a pass stores a stream while no transcript exists in any root, and the
+//     transcript appears later, for example from a backup;
+//   - a pass stores a transcript, then the transcript or records in it are
+//     removed, and the stream is new or changes after that;
+//   - a release without transcript support stored a stream of CLI 1.6.4 or later,
+//     and the ledger has no checkpoint for its transcript.
+//
+// A capture outside of the data roots avoids all three. When that older release
+// read both files, the stream keeps the conversation and the transcript stays
+// silent. Later turns without a capture are then missing, and a fork of such a
+// conversation counts its copied calls.
 //
 // Antigravity 1.1.22 reports authoritative cumulative conversation usage in
 // print-mode stream JSON result records. The terminal step_update for the same
@@ -24,8 +42,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -62,7 +82,11 @@ type streamUsageRecord struct {
 type streamRecord struct {
 	Event          string `json:"event"`
 	ConversationID string `json:"conversation_id"`
-	Init           *struct {
+	StepUpdate     *struct {
+		ConversationID string `json:"conversation_id"`
+		StepIndex      int64  `json:"step_index"`
+	} `json:"step_update"`
+	Init *struct {
 		Model string `json:"model"`
 	} `json:"init"`
 	Result *struct {
@@ -75,9 +99,51 @@ type streamRecord struct {
 
 type streamReadResult struct {
 	Snapshots []model.AggregateSnapshot
-	Skipped   int
-	ScanErr   error
-	FormatErr error
+	// LastStep is the last step before the newest result of each conversation.
+	LastStep map[string]int64
+	// OldAccepted names the conversations with a result that releases before the
+	// transcript support could store.
+	OldAccepted map[string]bool
+	Skipped     int
+	ScanErr     error
+	FormatErr   error
+}
+
+// stateVersion marks a checkpoint of an adapter that reads transcripts and keeps
+// cache reads apart. A checkpoint without it hides usage that the older adapter
+// did not find, so the file is read once more.
+const stateVersion = 1
+
+// sourceState is SourceCheckpoint.State.
+type sourceState struct {
+	Version int `json:"version"`
+	// Silent is set on a transcript whose conversation an older release already
+	// stored from a stream.
+	Silent bool `json:"silent,omitempty"`
+	// Owned names the conversations that such a stream keeps.
+	Owned []string `json:"owned,omitempty"`
+}
+
+func checkpoint(src adapter.Source, size, mtimeNS int64, state sourceState) *model.SourceCheckpoint {
+	state.Version = stateVersion
+	raw, _ := json.Marshal(state)
+	return &model.SourceCheckpoint{
+		Tool: model.ToolAgy, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS, State: string(raw),
+	}
+}
+
+// metaRoots carries every discovered root, one per line. A capture in one root
+// can repeat a transcript in another.
+const metaRoots = "roots"
+
+func sourceRoots(src adapter.Source) []string {
+	if v := src.Meta[metaRoots]; v != "" {
+		return strings.Split(v, "\n")
+	}
+	if v := src.Meta["root"]; v != "" {
+		return []string{v}
+	}
+	return nil
 }
 
 // candidateDirs are the Antigravity data roots, relative to the user's home,
@@ -139,6 +205,7 @@ func (a Adapter) roots(cfg adapter.DiscoverConfig) []string {
 func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
 	seen := make(map[string]struct{})
 	var srcs []adapter.Source
+	var roots []string
 	for _, root := range a.roots(cfg) {
 		if root == "" || !adapter.IsDir(root) {
 			continue
@@ -150,6 +217,9 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 		if resolved, err := filepath.EvalSymlinks(root); err == nil {
 			root = resolved
 		}
+		roots = append(roots, root)
+	}
+	for _, root := range roots {
 		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -182,7 +252,7 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 				Class: class,
 				Path:  path,
 				Label: "Antigravity turns: " + path,
-				Meta:  map[string]string{"root": root},
+				Meta:  map[string]string{"root": root, metaRoots: strings.Join(roots, "\n")},
 			})
 			return nil
 		})
@@ -206,12 +276,18 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 		return adapter.Observation{}, fmt.Errorf("agy: stat %s: %w", src.Path, err)
 	}
 	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
-	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS {
+	var state sourceState
+	if cp != nil && cp.State != "" {
+		_ = json.Unmarshal([]byte(cp.State), &state)
+	}
+	unchanged := cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS
+	readByOld := cp != nil && state.Version != stateVersion
+	if unchanged && !readByOld {
 		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 	}
 
 	if conversation := transcriptConversation(src.Path); conversation != "" {
-		return collectTranscript(src, conversation, size, mtimeNS)
+		return collectTranscript(ctx, src, conversation, size, mtimeNS, state, readByOld)
 	}
 
 	now := time.Now().UTC()
@@ -220,7 +296,7 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 		return adapter.Observation{}, fmt.Errorf("agy: inspect %s: %w", src.Path, err)
 	}
 	if stream {
-		return collectStreamFile(src, size, mtimeNS, now)
+		return collectStreamFile(src, size, mtimeNS, now, state, readByOld && unchanged)
 	}
 
 	res, err := shape.ReadFile(src.Path, now)
@@ -233,9 +309,7 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 		// The read completed (skipped lines are permanently unparseable, not
 		// partial), so the checkpoint may advance. A scan abort withholds it:
 		// the unread remainder must be re-read next cycle.
-		obs.Checkpoint = &model.SourceCheckpoint{
-			Tool: model.ToolAgy, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
-		}
+		obs.Checkpoint = checkpoint(src, size, mtimeNS, state)
 	}
 	switch {
 	case res.ScanErr != nil && res.Skipped > 0:
@@ -283,30 +357,38 @@ func isStreamFile(path string) (bool, error) {
 	return false, nil
 }
 
-func collectStreamFile(src adapter.Source, size, mtimeNS int64, now time.Time) (adapter.Observation, error) {
+// collectStreamFile reads one captured stream. storedByOld says that an older
+// release read exactly this content, so its ledger already holds the snapshots.
+func collectStreamFile(src adapter.Source, size, mtimeNS int64, now time.Time, state sourceState, storedByOld bool) (adapter.Observation, error) {
 	res, err := readStreamFile(src.Path, now)
 	if err != nil {
 		return adapter.Observation{}, fmt.Errorf("agy: read %s: %w", src.Path, err)
 	}
 
 	var obs adapter.Observation
+	var readErrs []error
 	for _, s := range res.Snapshots {
-		reported, err := transcriptReports(src.Meta["root"], s.SessionID)
-		if err != nil {
-			// Unknown ownership: hold the source back rather than count twice.
-			return adapter.Observation{}, fmt.Errorf("agy: read transcript of %s: %w", s.SessionID, err)
+		if storedByOld {
+			state.Owned = append(state.Owned, s.SessionID)
 		}
-		if !reported {
+		if slices.Contains(state.Owned, s.SessionID) {
 			obs.Snapshots = append(obs.Snapshots, s)
+			continue
+		}
+		rest, ok, err := subtractTranscripts(s, sourceRoots(src), res.LastStep[s.SessionID])
+		if err != nil {
+			// Unknown coverage: hold this conversation back rather than count twice.
+			readErrs = append(readErrs, fmt.Errorf("agy: read transcript of %s: %w", s.SessionID, err))
+			continue
+		}
+		if ok {
+			obs.Snapshots = append(obs.Snapshots, rest)
 		}
 	}
-	if res.ScanErr == nil && res.FormatErr == nil {
-		obs.Checkpoint = &model.SourceCheckpoint{
-			Tool: model.ToolAgy, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
-		}
+	if res.ScanErr == nil && res.FormatErr == nil && len(readErrs) == 0 {
+		obs.Checkpoint = checkpoint(src, size, mtimeNS, state)
 	}
 
-	var readErrs []error
 	if res.FormatErr != nil {
 		readErrs = append(readErrs, fmt.Errorf("agy: incompatible stream %s: %w", src.Path, res.FormatErr))
 	}
@@ -328,7 +410,8 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 
 	models := make(map[string]string)
 	latest := make(map[string]model.AggregateSnapshot)
-	var out streamReadResult
+	steps := make(map[string]int64)
+	out := streamReadResult{LastStep: make(map[string]int64), OldAccepted: make(map[string]bool)}
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64<<10), maxStreamRecordBytes)
 	for scanner.Scan() {
@@ -351,6 +434,9 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 		case "step_update":
 			// Its usage is the current step only. The result record below is the
 			// authoritative cumulative conversation counter.
+			if rec.StepUpdate != nil {
+				steps[rec.StepUpdate.ConversationID] = max(steps[rec.StepUpdate.ConversationID], rec.StepUpdate.StepIndex)
+			}
 		case "result":
 			if rec.Result == nil || rec.Result.ConversationID == "" || rec.Result.Status == "" || rec.Result.NumTurns <= 0 {
 				out.FormatErr = errors.Join(out.FormatErr, streamFormatError("result record missing conversation_id, status, or num_turns"))
@@ -371,6 +457,13 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 			if err != nil {
 				out.FormatErr = errors.Join(out.FormatErr, err)
 				continue
+			}
+			out.LastStep[rec.Result.ConversationID] = math.MaxInt64
+			if step, ok := steps[rec.Result.ConversationID]; ok {
+				out.LastStep[rec.Result.ConversationID] = step
+			}
+			if u.CacheReadTokens <= u.InputTokens {
+				out.OldAccepted[rec.Result.ConversationID] = true
 			}
 			raw, _ := json.Marshal(struct {
 				Model    string      `json:"model"`
