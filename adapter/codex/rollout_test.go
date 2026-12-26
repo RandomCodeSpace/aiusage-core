@@ -128,6 +128,11 @@ func TestMigratedRolloutDoesNotCountAgain(t *testing.T) {
 	if got := totals(collect(before.Checkpoint, migrated...).Events); fmt.Sprint(got) != "[410]" {
 		t.Fatalf("after the migration = %v", got)
 	}
+	// A checkpoint of v0.1.0 has no total.
+	before.Checkpoint.State = "{}"
+	if got := totals(collect(before.Checkpoint, migrated...).Events); fmt.Sprint(got) != "[410]" {
+		t.Fatalf("after the migration, with a checkpoint of v0.1.0 = %v", got)
+	}
 	// Without a checkpoint nobody read the file, so all of it is new.
 	if got := totals(collect(nil, migrated...).Events); fmt.Sprint(got) != "[210 310 410]" {
 		t.Fatalf("first read = %v", got)

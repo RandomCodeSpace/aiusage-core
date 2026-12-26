@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -307,6 +308,10 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 			start, state = cp.Offset, old
 		} else {
 			counted = old.Total
+			if old.Version < 1 {
+				// v0.1.0 stored no total, but it read the file to the end.
+				counted = math.MaxInt64
+			}
 		}
 	}
 	if start > 0 && state.Version < 1 {
