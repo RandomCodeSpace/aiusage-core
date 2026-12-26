@@ -77,6 +77,7 @@ package dsh
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -90,8 +91,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/klauspost/compress/zstd"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
 	"github.com/RandomCodeSpace/aiusage-core/model"
@@ -679,9 +678,8 @@ type pendingCall struct {
 // openTranscript opens the transcript read-only and returns a reader over its
 // logical JSONL lines, plus a closer for whatever it wrapped.
 //
-// A `.zstd` transcript is a concatenation of independent frames; the decoder
-// consumes them as one stream, which is exactly how the file is meant to be
-// read back. The decode is bounded by maxDecoded.
+// A `.zstd` transcript is a concatenation of independent frames; frameReader
+// checks and joins them. The decode is bounded by maxDecoded.
 func openTranscript(path string) (io.Reader, func(), error) {
 	f, err := os.Open(path) // read-only; never O_RDWR, never locked
 	if err != nil {
@@ -690,14 +688,17 @@ func openTranscript(path string) (io.Reader, func(), error) {
 	if !strings.HasSuffix(path, ".zstd") {
 		return f, func() { _ = f.Close() }, nil
 	}
-	// Concurrency 1: a decoder that spawns goroutines per frame would make a
-	// per-cycle scan of many sessions unbounded in threads for no gain here.
-	z, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+	fi, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
 		return nil, nil, err
 	}
-	return &boundedReader{r: z, left: maxDecoded}, func() { z.Close(); _ = f.Close() }, nil
+	z, err := newFrameReader(f, fi.Size())
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return z, func() { z.Close(); _ = f.Close() }, nil
 }
 
 // errTooLarge is returned once a decompressed transcript passes maxDecoded.
@@ -745,7 +746,8 @@ func readTranscript(ctx context.Context, path string, mtime time.Time) (result, 
 		curProv   string
 		// usage rows in log order, paired with the step they belong to so the
 		// anchors can be resolved after the whole file is read.
-		br = bufio.NewReaderSize(r, 64*1024)
+		br   = bufio.NewReaderSize(r, 64*1024)
+		line bytes.Buffer
 	)
 
 	// header is the FIRST NON-EMPTY line, not physical line 0. A blank line
@@ -760,7 +762,12 @@ func readTranscript(ctx context.Context, path string, mtime time.Time) (result, 
 			res.scanErr = ctx.Err()
 			break
 		}
-		raw, rerr := br.ReadBytes('\n')
+		tooLong, rerr := readLine(br, &line)
+		if tooLong {
+			res.skipped++
+			seenFirst = true
+		}
+		raw := line.Bytes()
 		if len(raw) == 0 && rerr != nil {
 			if !errors.Is(rerr, io.EOF) {
 				res.scanErr = rerr
