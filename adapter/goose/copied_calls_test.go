@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
 	"github.com/RandomCodeSpace/aiusage-core/model"
@@ -58,7 +60,7 @@ func oldCheckpoint(t *testing.T, cp *model.SourceCheckpoint) *model.SourceCheckp
 	if err := json.Unmarshal([]byte(cp.State), &state); err != nil {
 		t.Fatal(err)
 	}
-	delete(state, "lastCalls")
+	delete(state, "calls")
 	b, err := json.Marshal(state)
 	if err != nil {
 		t.Fatal(err)
@@ -220,4 +222,78 @@ func TestCallsAroundEdits(t *testing.T) {
 	// Goose can use the id of a deleted session again.
 	writeRows(t, path, session("s1", 1080)+call(115, "m6", "s1", 1090))
 	poll(t, path, cp, "goose|call|s1|115|0")
+}
+
+// TestReusedMessageIDIsNotACopy: a provider can give two answers the same id in the
+// second in which the later session starts. Different tool requests are proof of
+// two calls. A copy whose original got a generated title after the fork is still a
+// copy, because the requests are the same.
+func TestReusedMessageIDIsNotACopy(t *testing.T) {
+	path := emptyDB(t)
+	other := strings.Replace(call(102, "x", "s2", 1010), `"name":"shell"`, `"name":"read"`, 1)
+	otherID := strings.Replace(call(103, "x", "s3", 1010), "call_0", "call_1", 1)
+	writeRows(t, path, session("s1", 1000)+session("s2", 1010)+session("s3", 1010)+session("s4", 1010)+
+		call(101, "x", "s1", 1010)+other+otherID+call(104, "x", "s4", 1010)+
+		`UPDATE messages SET content_json = json_set(content_json, '$[0]._meta',
+			json('{"goose.toolSummary.title":"redacted"}')) WHERE id = 101;`)
+	poll(t, path, nil, "goose|call|s1|101|0", "goose|call|s2|102|0", "goose|call|s3|103|0")
+}
+
+// TestEditKeepsUnreadCallOfTheLastSecond: call m2 has the same second as the last
+// call that was read, and an edit writes both again before the next poll.
+func TestEditKeepsUnreadCallOfTheLastSecond(t *testing.T) {
+	path := emptyDB(t)
+	writeRows(t, path, session("s1", 1000)+call(101, "m1", "s1", 1010))
+	cp := poll(t, path, nil, "goose|call|s1|101|0").Checkpoint
+	writeRows(t, path, "DELETE FROM messages;"+call(103, "m1", "s1", 1010)+call(104, "m2", "s1", 1010))
+	cp = poll(t, path, cp, "goose|call|s1|104|0").Checkpoint
+	writeRows(t, path, "DELETE FROM messages;"+call(105, "m1", "s1", 1010)+call(106, "m2", "s1", 1010))
+	poll(t, path, cp)
+}
+
+// TestDeletedSessionsLeaveTheCheckpoint: a session that goose deleted has no entry
+// any more. A session that only lost its messages keeps it, so that an import or an
+// edit of the old messages adds nothing.
+func TestDeletedSessionsLeaveTheCheckpoint(t *testing.T) {
+	path := emptyDB(t)
+	writeRows(t, path, session("s1", 1000)+session("s2", 1000)+
+		call(101, "m1", "s1", 1010)+call(102, "m2", "s2", 1010))
+	cp := poll(t, path, nil, "goose|call|s1|101|0", "goose|call|s2|102|0").Checkpoint
+	writeRows(t, path, "DELETE FROM messages; DELETE FROM sessions WHERE id = 's1';")
+	cp = poll(t, path, cp).Checkpoint
+	var state ckptState
+	if err := json.Unmarshal([]byte(cp.State), &state); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := state.LastCalls["s2"]; !ok || len(state.LastCalls) != 1 {
+		t.Errorf("last calls = %v, want only s2", state.LastCalls)
+	}
+	writeRows(t, path, call(103, "m2", "s2", 1010))
+	poll(t, path, cp)
+}
+
+// TestManyMessagesWithOneID: the search for copies must not grow with the square of
+// the number of messages that share an id.
+func TestManyMessagesWithOneID(t *testing.T) {
+	const n = 5000
+	path := emptyDB(t)
+	writeRows(t, path, session("s1", 1000)+session("s2", 1000)+manyCalls("s1", n)+manyCalls("s2", n))
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	obs, err := New().Collect(ctx, adapter.Source{Tool: model.ToolGoose, Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obs.Activity) != n {
+		t.Errorf("calls = %d, want the %d of the first session", len(obs.Activity), n)
+	}
+}
+
+// manyCalls adds n messages with the id x to a session.
+func manyCalls(session string, n int) string {
+	return fmt.Sprintf(`WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < %d)
+		INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp)
+		SELECT 'x', '%s', 'assistant',
+		'[{"type":"toolRequest","id":"call_' || n || '","toolCall":{"status":"success","value":{"name":"shell","arguments":{}}}}]', 900
+		FROM i;`, n, session)
 }

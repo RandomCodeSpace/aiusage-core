@@ -57,6 +57,16 @@
 // the store reports the calls as unattributed rather than as free. See
 // activity.go.
 //
+// COPIED CALLS. `--fork` and `--edit` write old messages again, and activity.go
+// skips these copies. Three cases remain:
+//   - A fork counts its copy of a call when the original message is gone before the
+//     poll, by a delete of the session or by a rewind.
+//   - The first poll after an upgrade from a version without LastCalls counts a
+//     call again when that version read its message but not yet its ledger row, and
+//     an edit came before the upgrade.
+//   - After such an upgrade, an edit loses an unread call at the same second as the
+//     last call that the old version read.
+//
 // CRITICAL: strictly read-only. The DSN is mode=ro plus query_only(1) plus
 // busy_timeout — never immutable=1, because goose holds this database open in
 // WAL mode and writes it live; an immutable reader ignores the WAL and would
@@ -209,9 +219,9 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 // the two, and equal stamps mean the database cannot hold anything new and is
 // not even opened. Messages carries the SECOND watermark — activity comes from
 // a different table than usage and advances independently — while the ledger
-// watermark rides the checkpoint's own Watermark field. LastCalls is the
-// created_timestamp of the last tool call read per session; it is nil in a
-// checkpoint of an older version (see activityQuery).
+// watermark rides the checkpoint's own Watermark field. LastCalls holds the last
+// tool calls read per session; it is nil in a checkpoint of an older version (see
+// activityQuery).
 type ckptState struct {
 	DBSize   int64 `json:"dbSize"`
 	DBMTime  int64 `json:"dbMtime"`
@@ -219,7 +229,7 @@ type ckptState struct {
 	WALMTime int64 `json:"walMtime"`
 	Messages int64 `json:"messages,omitempty"`
 
-	LastCalls map[string]int64 `json:"lastCalls"`
+	LastCalls map[string]lastCall `json:"calls"`
 }
 
 // sameFiles reports whether both file stamps match, i.e. nothing has been
@@ -260,7 +270,7 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 
 	usageMark := int64(0)
 	msgMark := int64(0)
-	var last map[string]int64
+	var last map[string]lastCall
 	if cp != nil {
 		usageMark = cp.Watermark
 		if cp.State != "" {
