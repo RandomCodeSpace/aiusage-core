@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
@@ -73,10 +72,11 @@ type Adapter struct {
 	cache *parseCache
 }
 
-// New returns a Claude Code adapter with an in-memory per-file parse cache.
+// New returns a Claude Code adapter with an in-memory per-file parse cache. The
+// cache is compressed and limited to 64 MiB.
 // Keep the adapter or its registry across passes to reuse unchanged files.
 func New() adapter.Adapter {
-	return Adapter{cache: &parseCache{roots: make(map[string]map[string]parsedFile)}}
+	return Adapter{cache: newParseCache()}
 }
 
 // ID returns the stable tool identifier.
@@ -199,15 +199,9 @@ type fileStamp struct {
 	MTimeNS int64 `json:"mtime"`
 }
 
-type parseCache struct {
-	mu    sync.Mutex
-	roots map[string]map[string]parsedFile
-}
-
 // parsedFile retains candidates before deduplication, so cross-file collisions
 // and the unions of activity and attribution still see every transcript record.
 type parsedFile struct {
-	stamp      fileStamp
 	candidates []candidate
 	hooks      []model.ActivityEvent
 	err        error
@@ -230,15 +224,11 @@ func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Obser
 // excluded. Persisted event identities keep replayed observations idempotent.
 func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
 	projDir := filepath.Join(src.Path, "projects")
-	var cache map[string]parsedFile
+	var cache map[string]cachedFile
 	if a.cache != nil {
 		a.cache.mu.Lock()
 		defer a.cache.mu.Unlock()
-		cache = a.cache.roots[src.Path]
-		if cache == nil {
-			cache = make(map[string]parsedFile)
-			a.cache.roots[src.Path] = cache
-		}
+		cache = a.cache.root(src.Path)
 	}
 
 	type entry struct {
@@ -288,7 +278,7 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 	}
 	for path := range cache {
 		if _, present := manifest[path]; !present {
-			delete(cache, path)
+			a.cache.drop(cache, path)
 		}
 	}
 
@@ -308,18 +298,20 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 			}, ctx.Err()
 		}
 		stamp, stamped := manifest[e.path]
-		parsed, cached := cache[e.path]
-		readComplete := true
-		if !cached || !stamped || parsed.stamp != stamp {
-			parsed = parsedFile{stamp: stamp}
+		var parsed parsedFile
+		cached, readComplete := false, true
+		if a.cache != nil && stamped {
+			parsed, cached = a.cache.load(cache, e.path, stamp)
+		}
+		if !cached {
 			readComplete, parsed.err = parseFile(e.path, e.segment, &parsed)
-			if cache != nil {
+			if a.cache != nil {
 				// Never reuse a partial read or bytes changed during parsing.
 				info, err := os.Stat(e.path)
 				if readComplete && stamped && err == nil && stamp == (fileStamp{Size: info.Size(), MTimeNS: info.ModTime().UnixNano()}) {
-					cache[e.path] = parsed
+					a.cache.store(cache, e.path, stamp, parsed)
 				} else {
-					delete(cache, e.path)
+					a.cache.drop(cache, e.path)
 				}
 			}
 		}

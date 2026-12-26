@@ -141,6 +141,15 @@ was always possible for a file that is deleted before a pass reads it. A group
 makes the window larger: from one source to at most 256 sources of one pass.
 Usage that a commit already stored stays in the ledger.
 
+## Claude parse cache
+
+An adapter from `claudecode.New` keeps the parsed records of unchanged
+transcripts in memory as compressed blocks. The blocks of one adapter are limited
+to 64 MiB; records in use during a pass are not part of the limit. A transcript
+that does not fit is read again in each pass that follows a change. A block that
+cannot be read is dropped, and its transcript is read again. The cache never
+changes a result, only the time of a pass.
+
 ## Accounting guarantees
 
 - Replaying the same event source deduplicates by stable usage identity.
