@@ -11,8 +11,9 @@
 // dedup key while the ledger next door hands out a per-record randomUUID. The
 // ledger record carries exactly: schemaVersion, id, timestamp, localDate,
 // localMonth, sessionId, model, authType, source, inputTokens, outputTokens,
-// cachedTokens, thoughtsTokens, totalTokens, apiDurationMs. Every one of those
-// is a counter or an identity; the surface has no content field at all.
+// cachedTokens, thoughtsTokens, totalTokens, apiDurationMs, and from 0.28.6 also
+// executionId. Every one of those is a counter or an identity; the surface has no
+// content field at all.
 //
 // ABSENCE IS NOT PROOF OF NON-USE. The write is gated on
 // `privacy.usageStatisticsEnabled` (default true, overridable per run by
@@ -22,11 +23,15 @@
 // deliberate privacy choice as a fault, and inventing a fallback surface would
 // collect what the user turned off.
 //
-// PRESENCE IS NOT PROOF OF EVERYTHING EITHER. The same call site skips the
-// write for an INTERNAL prompt id, so the harness's own utility calls (next
-// speaker checks, summarisation and the like) spend tokens that never reach
-// this ledger. The rows that are here are exact; the ledger is a floor, not a
-// bill, and it will read low against a provider console.
+// PRESENCE IS NOT PROOF OF EVERYTHING EITHER. Before 0.28.6 the same call site
+// skips the write for an INTERNAL prompt id, so the harness's own utility calls
+// (next speaker checks, summarisation and the like) spend tokens that never reach
+// this ledger. From 0.28.6 it writes them too, with the source "main". The rows
+// that are here are exact; a ledger of an older version is a floor, not a bill,
+// and it will read low against a provider console.
+//
+// Newer versions also write usage/api-errors-<localMonth>.jsonl. It lists failed
+// requests without any token count, so it is not a source.
 //
 // THE BUCKET COMES FROM `timestamp`, NEVER FROM THE FILE NAME. Two fields of
 // this surface are writer-local by the harness's own documentation: the record's

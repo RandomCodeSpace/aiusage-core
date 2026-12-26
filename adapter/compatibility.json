@@ -4,27 +4,49 @@
     {
       "tool": "claude-code",
       "harness": "Claude Code",
-      "version": "2.1.269",
-      "captured_at": "2026-09-12T15:38:40Z",
+      "version": "2.1.358",
+      "captured_at": "2026-12-26T18:46:52Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Read a bounded snapshot of an existing local transcript; record its embedded writer version and UTC extraction time. Do not invoke a provider or modify the source.",
-        "Select two observed usage identities and their tool records; retain exact accounting counters, timestamps and the model.",
-        "Remove content and operational metadata while retaining original stable IDs, counters, timestamps and model/provider identifiers; replace project and skill names only.",
+        "Read a bounded prefix of an existing local transcript that the writer version made; work on a copy. Record the embedded writer version and the UTC extraction time. Do not start the program, invoke a provider or modify the source.",
+        "Select two usage identities and their tool records from a project transcript, one identity from its sub-agent transcript, the stop hook record and the last cost-state record.",
+        "Build the fixtures from an allowlist of fields.",
         "Replay the frozen prefix, repeat it, append the next captured usage, and verify exact normalized facts and zero duplicate insertions in a temporary ledger. Re-read the fixture to verify unchanged bytes.",
-        "Verify required-anchor removal/rename/type/null cases and unknown-field additions against the frozen capture; preserve incomplete EOF and legacy supported records."
+        "Sum usage with a separate script, dedup by message id, for copies of three sessions with sub-agent files and compare with the adapter."
       ],
-      "sanitization": "Content and project/skill names redacted; original record, parent, session, request, message, turn and call IDs retained wherever present. Counter values, timestamps and model/provider identifiers are unchanged. Rows were selected uniquely from the original capture reconstructed by exact SHA-256 newline-prefix match; no fresh-source substitution. Source snapshot SHA256 f043eb690c88a353c7127dc52f7386acc671c160f2a9c8e5b5f2b2105cdf2282; fixture SHA256 f32eeef149eac331d291f8887f32e0be6ecbb0232d85c07ff2a1af37e3232e0c.",
+      "sanitization": "Built from an allowlist of fields. Content, tool inputs, working folder and the sub-agent name are replaced; all other metadata is left out. Original session, request, message, record and call IDs, counter values, timestamps and model names are unchanged. Source prefix SHA256: transcript 1faefee2af4af435dfba21d644ca0eaf30e7a22def0029e1541160b89dd548b3 (946 lines), sub-agent b9e2fdd128c8853a2160e94c0ad232a870cc5eadb67ff54bd88d22d5c6b60eec (37 lines). Fixture SHA256: afad523e8564086b09cddc41a4f1b75ed60fc6be5b33abd875adade0182cbda0 and 5175d2ae44ae5dd787d0160759deb8157754939e7ac21fceda80d0910c798bcd.",
       "surfaces": [
         {
           "name": "project transcript JSONL",
           "origin": "live",
-          "fixture": "adapter/claudecode/testdata/live-2.1.269.jsonl",
+          "fixture": "adapter/claudecode/testdata/live-2.1.358.jsonl",
           "package": "./adapter/claudecode",
-          "oracle": "TestLive21269Replay",
+          "oracle": "TestLive21358Replay",
           "discriminator": "assistant transcript record with message.usage",
+          "required_anchors": [
+            "type",
+            "message.id",
+            "message.model",
+            "message.usage"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": true,
+            "turn_context": false,
+            "reasoning": true
+          }
+        },
+        {
+          "name": "sub-agent transcript JSONL",
+          "origin": "live",
+          "fixture": "adapter/claudecode/testdata/live-2.1.358-subagent.jsonl",
+          "package": "./adapter/claudecode",
+          "oracle": "TestLive21358Replay",
+          "discriminator": "assistant record with isSidechain in <session>/subagents",
           "required_anchors": [
             "type",
             "message.id",
@@ -472,22 +494,67 @@
     {
       "tool": "crush",
       "harness": "Crush",
-      "version": "0.85.0 (718edba704583245d1be5cde47785f458e430f35)",
-      "captured_at": "2026-09-13T08:11:27Z",
+      "version": "1.2.1 (1cda8eb5cab02556d0dc93ea99e9fe42c57a5288)",
+      "captured_at": "2026-12-26T18:47:17Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Use the isolated Crush configuration and two bounded prompts recorded in adapter/crush/testdata/live-0.85.0-ollama-cloud/capture.json with an existing OLLAMA_API_KEY.",
-        "Run Crush 0.85.0 against Ollama Cloud gpt-oss:20b with the official per-million-token rates from https://ollama.com/pricing: input 0.07, output 0.30, cached input 0.035 USD. The caller authorized this Cloud capture.",
-        "Capture the project SQLite database after the first prompt and after one short --continue prompt using read-only SQLite Connection.backup. Each command exits successfully; tools and external context loading are disabled.",
-        "Retain the harness-recorded session cost and assigned counters exactly. Replace content fields only and export messages before sessions so insert triggers cannot rewrite captured timestamps.",
-        "Replay with TestLiveOllamaCloudCostReplay: initial import, repeated read, actual second-snapshot growth, repeated second read, and fresh-total reconciliation."
+        "Install the Crush 1.2.1 release archive from GitHub into a new directory. Use the isolated configuration and the two short prompts in adapter/crush/testdata/live-1.2.1-ollama-cloud/capture.json.",
+        "Run it against Ollama Cloud glm-5.3-flash:cloud through the local Ollama, with the published rates from https://ollama.com/pricing: input 0.15, output 0.50, cached input 0.03 USD per million tokens. No API key is necessary.",
+        "The first prompt reads a small file with the view tool. The second prompt continues the session and starts one subagent. Copy the project database after each prompt with read-only SQLite Connection.backup.",
+        "Replay with TestLive121CostReplay: first import, repeated read, growth, repeated read, and a fresh import. Compare the cost with the token counters of the proxy in front of Ollama multiplied by the rates."
       ],
-      "sanitization": "Exact capture metadata, provider rates, configuration, and source/fixture hashes are in capture.json. Session/message IDs, joins, numeric values, provider/model and timestamps are retained; titles, todos and message parts are replaced with planted placeholders. No credentials, private context or reasoning text are included. Cost is Crush-calculated at published rates, not an account invoice.",
+      "sanitization": "Capture metadata, rates, configuration, proxy counters and hashes are in capture.json. IDs, joins, counters, costs, provider, model and timestamps are real. Titles are replaced, and message parts keep only type, tool name and finish reason. The cost is calculated by Crush at published rates. It is not an account invoice.",
       "surfaces": [
         {
-          "name": "Ollama Cloud project SQLite first snapshot",
+          "name": "Ollama Cloud project SQLite first snapshot (1.2.1)",
+          "origin": "live",
+          "fixture": "adapter/crush/testdata/live-1.2.1-ollama-cloud/first.sql",
+          "package": "./adapter/crush",
+          "oracle": "TestLive121CostReplay",
+          "discriminator": "Crush 1.2.1 sessions/messages tables with a positive native session cost",
+          "required_anchors": [
+            "sessions.id",
+            "sessions.cost",
+            "messages.session_id",
+            "messages.provider",
+            "messages.model"
+          ],
+          "evidence": {
+            "nonzero_usage": false,
+            "nonzero_vendor_cost": true,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "Ollama Cloud project SQLite second snapshot (1.2.1)",
+          "origin": "live",
+          "fixture": "adapter/crush/testdata/live-1.2.1-ollama-cloud/second.sql",
+          "package": "./adapter/crush",
+          "oracle": "TestLive121CostReplay",
+          "discriminator": "Crush 1.2.1 sessions/messages tables with a positive native session cost that includes the cost of a child session",
+          "required_anchors": [
+            "sessions.id",
+            "sessions.cost",
+            "messages.session_id",
+            "messages.provider",
+            "messages.model"
+          ],
+          "evidence": {
+            "nonzero_usage": false,
+            "nonzero_vendor_cost": true,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "Ollama Cloud project SQLite first snapshot (0.85.0)",
           "origin": "live",
           "fixture": "adapter/crush/testdata/live-0.85.0-ollama-cloud/first.sql",
           "package": "./adapter/crush",
@@ -510,7 +577,7 @@
           }
         },
         {
-          "name": "Ollama Cloud project SQLite second snapshot",
+          "name": "Ollama Cloud project SQLite second snapshot (0.85.0)",
           "origin": "live",
           "fixture": "adapter/crush/testdata/live-0.85.0-ollama-cloud/second.sql",
           "package": "./adapter/crush",
@@ -549,7 +616,8 @@
           "package": "./adapter/crush",
           "test": "TestAssignedTokenColumnsNeverBecomeUsage"
         }
-      ]
+      ],
+      "gaps": []
     },
     {
       "tool": "dsh",
@@ -612,26 +680,76 @@
     {
       "tool": "goose",
       "harness": "Goose",
-      "version": "1.46.0",
-      "captured_at": "2026-08-31T15:10:23Z",
+      "version": "1.64.0",
+      "captured_at": "2026-12-26T18:46:06Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "goose --version",
-        "Create an empty mode-700 temporary working directory and an empty temporary XDG data home; retain the existing Goose configuration directory only for its provider selection.",
-        "From the empty working directory, run XDG_DATA_HOME='<temporary data home>' goose run --text '<bounded arithmetic prompt that explicitly forbids tools>' --no-profile --max-turns 1 --output-format json"
+        "Install the Goose 1.64.0 release archive (x86_64-unknown-linux-gnu) from https://github.com/aaif-goose/goose into a new directory. The project block/goose moved to this organization.",
+        "Use an empty HOME and empty XDG directories, an empty working directory with one small text file, GOOSE_PROVIDER=ollama, GOOSE_MODEL=glm-5.3-flash:cloud, GOOSE_DISABLE_KEYRING=1, and OLLAMA_HOST set to a local proxy that logs only token counters.",
+        "Run goose run --no-profile --with-builtin developer --max-turns 4 -n cap --text '<read the file with one tool call>', then the same command with --resume and a short prompt that forbids tools.",
+        "Copy sessions.db after each command with read-only SQLite Connection.backup. Replay with TestLive1640Replay and compare each ledger row with the proxy log."
       ],
-      "sanitization": "The 1.46.0 fixture replaces session names, all message text, message identifiers, model configuration, and the workspace path; unrelated provider-inventory tables were omitted. Schema version 16, the relevant writer table definitions, row relationships, timestamps, model/provider identity, counters, and NULL vendor cost were retained. The earlier fixture retains its existing replacements and unattributed-tool shape. No provider credential or configuration file is present in either fixture.",
+      "sanitization": "The 1.64.0 fixtures replace the session name, all message text, tool arguments, tool output and the working directory. The empty provider_inventory tables are omitted. IDs, timestamps, model, provider, tool names, counters and NULL costs are real. The 1.46.0 fixture replaces session names, all message text, message identifiers, model configuration, and the workspace path; unrelated provider-inventory tables were omitted. Schema version 16, the relevant writer table definitions, row relationships, timestamps, model/provider identity, counters, and NULL vendor cost were retained. The earlier fixture retains its existing replacements and unattributed-tool shape. No provider credential or configuration file is present in either fixture.",
       "surfaces": [
         {
-          "name": "sessions SQLite database schema 16",
+          "name": "sessions SQLite database schema 18 (1.64.0)",
+          "origin": "live",
+          "fixture": "adapter/goose/testdata/live-1.64.0-first.sql",
+          "package": "./adapter/goose",
+          "oracle": "TestLive1640Replay",
+          "discriminator": "usage_ledger table at schema_version 18 with cached input and one tool call",
+          "required_anchors": [
+            "usage_ledger.id",
+            "usage_ledger.session_id",
+            "usage_ledger.total_tokens",
+            "usage_ledger.cost"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": true,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "sessions SQLite growth rows of a resumed session (1.64.0)",
+          "origin": "live",
+          "fixture": "adapter/goose/testdata/live-1.64.0-growth.sql",
+          "package": "./adapter/goose",
+          "oracle": "TestLive1640Replay",
+          "discriminator": "rows that the second turn added to usage_ledger and messages",
+          "required_anchors": [
+            "usage_ledger.id",
+            "usage_ledger.session_id",
+            "usage_ledger.total_tokens",
+            "usage_ledger.cost"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "sessions SQLite database schema 16 (1.46.0)",
           "origin": "live",
           "fixture": "adapter/goose/testdata/sessions.sql",
           "package": "./adapter/goose",
           "oracle": "TestLedgerMappingIsExact",
           "discriminator": "usage_ledger table at schema_version 16",
-          "required_anchors": ["usage_ledger.id", "usage_ledger.session_id", "usage_ledger.total_tokens", "usage_ledger.cost"],
+          "required_anchors": [
+            "usage_ledger.id",
+            "usage_ledger.session_id",
+            "usage_ledger.total_tokens",
+            "usage_ledger.cost"
+          ],
           "evidence": {
             "nonzero_usage": true,
             "nonzero_vendor_cost": false,
@@ -648,7 +766,12 @@
           "package": "./adapter/goose",
           "oracle": "TestLive146FixtureExactEvent",
           "discriminator": "usage_ledger table at schema_version 16 from an isolated one-turn run",
-          "required_anchors": ["usage_ledger.id", "usage_ledger.session_id", "usage_ledger.total_tokens", "usage_ledger.cost"],
+          "required_anchors": [
+            "usage_ledger.id",
+            "usage_ledger.session_id",
+            "usage_ledger.total_tokens",
+            "usage_ledger.cost"
+          ],
           "evidence": {
             "nonzero_usage": true,
             "nonzero_vendor_cost": false,
@@ -660,9 +783,20 @@
         }
       ],
       "traps": [
-        {"name": "split-identity", "not_applicable": "Usage ledger and message activity retain separate stable row identities; the source exposes no honest join between them."},
-        {"name": "cumulative-vs-event", "package": "./adapter/goose", "test": "TestSessionAccumulatorsAreNeverSummed"},
-        {"name": "assigned-not-accumulated", "package": "./adapter/goose", "test": "TestQueriesReadNoSessionCounters"}
+        {
+          "name": "split-identity",
+          "not_applicable": "Usage ledger and message activity retain separate stable row identities; the source exposes no honest join between them."
+        },
+        {
+          "name": "cumulative-vs-event",
+          "package": "./adapter/goose",
+          "test": "TestSessionAccumulatorsAreNeverSummed"
+        },
+        {
+          "name": "assigned-not-accumulated",
+          "package": "./adapter/goose",
+          "test": "TestQueriesReadNoSessionCounters"
+        }
       ],
       "gaps": []
     },
@@ -842,20 +976,44 @@
     {
       "tool": "qwen-code",
       "harness": "Qwen Code",
-      "version": "0.21.12",
-      "captured_at": "2026-09-12T16:13:12.879783Z",
+      "version": "0.32.0",
+      "captured_at": "2026-12-26T18:53:27Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Two bounded noninteractive arithmetic samples using an existing local endpoint; second run resumes the same session. Tools disabled; 58-second process timeout; no new account or global config edits.",
-        "Freeze both actual source states; preserve original IDs, counter values, model identifiers, timestamps and record order. Replay prefix, repeat, real growth and idle collection in a temporary ledger.",
-        "Remove, rename, null and change types of required anchors; verify ErrSourceFormat with no checkpoint. Preserve legacy sparse/zero records and partial EOF. See owning capture.json for hashes and exact checks."
+        "Install @qwen-code/qwen-code@0.32.0 (npm dist-tag latest) into a new directory. Use an empty HOME, empty XDG directories, a working directory with one small text file, --auth-type openai, OPENAI_MODEL=deepseek-v4.1-flash:cloud, and OPENAI_BASE_URL set to a local proxy to Ollama that logs only token counters.",
+        "Run qwen -p '<read the file with read_file>', then qwen --resume <session> -y -p '<one Explore subagent>'. Copy ~/.qwen/usage/token-usage-<month>.jsonl after each run. Run once with an unknown model to get the error ledger in the same directory.",
+        "Replay both states in a temporary ledger with TestLive0320ReplayAndGrowth and compare each event with the proxy log. See live-0.32.0/capture.json for hashes and server counters."
       ],
-      "sanitization": "Content fields omitted through an accounting allow-list; original counters, times, models, record ordering, schema, and stable identities preserved exactly. Exact source/fixture hashes and raw replay identity proof are recorded in adapter/qwencode/testdata/live-2026-09-12/capture.json. Fresh thoughtsTokens are zero; exact installed 0.21.12 OpenAI-compatible conversion and ledger writer hashes/line references plus constructed TestTokenMapping provide the allowed reasoning alternative. No live nonzero reasoning is claimed.",
+      "sanitization": "The 0.32.0 ledgers hold only counters, times, random IDs and model names, so the fixtures are byte copies. The server reports no reasoning count: thoughtsTokens is the writer's estimate from the reasoning text, limited to the output count. The 0.21.12 fixture keeps its earlier proof in live-2026-09-12/capture.json.",
       "surfaces": [
         {
-          "name": "monthly usage ledger JSONL",
+          "name": "monthly usage ledger JSONL (0.32.0)",
+          "origin": "live",
+          "fixture": "adapter/qwencode/testdata/live-0.32.0/after.jsonl",
+          "package": "./adapter/qwencode",
+          "oracle": "TestLive0320ReplayAndGrowth",
+          "discriminator": "schemaVersion 1 usage record with executionId; source names the subagent",
+          "required_anchors": [
+            "schemaVersion when present: positive integer",
+            "id",
+            "versioned inputTokens",
+            "versioned outputTokens",
+            "versioned totalTokens",
+            "optional cachedTokens/thoughtsTokens: integer when present"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": true,
+            "reasoning": true
+          }
+        },
+        {
+          "name": "monthly usage ledger JSONL (written by 0.21.12)",
           "origin": "live",
           "fixture": "adapter/qwencode/testdata/live-2026-09-12",
           "package": "./adapter/qwencode",
@@ -875,18 +1033,19 @@
             "joined_activity": false,
             "unattributed_activity": false,
             "turn_context": false,
-            "reasoning": true
+            "reasoning": false
           }
         }
       ],
       "traps": [
         {
           "name": "split-identity",
-          "not_applicable": "Each ledger event has a provider-generated UUID that is the stable usage identity."
+          "not_applicable": "Each ledger event has its own random UUID, which is the stable usage identity."
         },
         {
           "name": "cumulative-vs-event",
-          "not_applicable": "The live ledger records independent request events; the event-vs-total relationship is pinned by exact record tests."
+          "package": "./adapter/qwencode",
+          "test": "TestLive0320ReplayAndGrowth"
         },
         {
           "name": "assigned-not-accumulated",
