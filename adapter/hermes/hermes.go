@@ -8,6 +8,12 @@
 // positive delta as an immutable event, so totals never undercount and survive
 // a later deletion of the source row.
 //
+// Auxiliary calls (title generation, compression, vision, background review and
+// so on) are not in the session counters. Hermes records them only in
+// session_model_usage, so the adapter emits one more snapshot for each
+// (session, task, model, provider) there. Named profiles keep their own
+// database at <home>/profiles/<name>/state.db.
+//
 // CRITICAL: strictly read-only. The SQLite database is opened with mode=ro so a
 // poll can never create, lock for writing, or modify the agent's state.
 package hermes
@@ -50,6 +56,18 @@ const sessionsQuery = `SELECT id, model, billing_provider, started_at, ended_at,
 	FROM sessions
 	WHERE model IS NOT NULL AND TRIM(model) != ''`
 
+// auxQuery selects the usage that is only in session_model_usage. Rows with an
+// empty task repeat the session counters. voice_chat is a main-loop route: its
+// calls are in the session counters too.
+const auxQuery = `SELECT session_id, task, model, billing_provider, MAX(last_seen),
+	SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_write_tokens), SUM(reasoning_tokens)
+	FROM session_model_usage
+	WHERE task NOT IN ('', 'voice_chat')
+	GROUP BY session_id, task, model, billing_provider`
+
+// metaRootDB names the database of the home that owns a profile database.
+const metaRootDB = "root_db"
+
 // Adapter reads the Hermes state database. Read-only.
 type Adapter struct{}
 
@@ -67,8 +85,9 @@ func (Adapter) DisplayName() string { return "Hermes" }
 // Cost is COMPUTED and there is NO activity at all: this adapter references
 // model.ActivityEvent nowhere, so its surface exposes usage and nothing else.
 //
-// The v2026.9.11 live session capture and exact writer accounting evidence
-// are recorded in testdata/live-2026.9.11.provenance.md.
+// The live session captures and the exact writer accounting evidence are
+// recorded in testdata/live-1.1.1.provenance.md and
+// testdata/live-2026.9.11.provenance.md.
 func (Adapter) Capabilities() model.ToolCapability {
 	return model.ToolCapability{
 		Tool:      model.ToolHermes,
@@ -100,31 +119,76 @@ func (a Adapter) homes(cfg adapter.DiscoverConfig) []string {
 	return []string{cfg.Root(model.ToolHermes, def)}
 }
 
-// Discover locates each <home>/state.db that exists as a regular file.
+// Discover locates each <home>/state.db and <home>/profiles/<name>/state.db
+// that exists as a regular file.
 func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
 	seen := make(map[string]struct{})
 	var srcs []adapter.Source
-	for _, home := range a.homes(cfg) {
-		if home == "" {
-			continue
-		}
+	add := func(home, rootDB string) {
 		db := filepath.Join(home, dbName)
 		if !isFile(db) {
-			continue
+			return
 		}
 		if _, dup := seen[db]; dup {
-			continue
+			return
 		}
 		seen[db] = struct{}{}
+		meta := map[string]string{"home": home}
+		if rootDB != "" {
+			meta[metaRootDB] = rootDB
+		}
 		srcs = append(srcs, adapter.Source{
 			Tool:  model.ToolHermes,
 			Class: model.Aggregate,
 			Path:  db,
 			Label: "Hermes sessions: " + db,
-			Meta:  map[string]string{"home": home},
+			Meta:  meta,
 		})
 	}
+	for _, home := range a.homes(cfg) {
+		if home == "" {
+			continue
+		}
+		add(home, "")
+		profiles := filepath.Join(home, "profiles")
+		entries, err := os.ReadDir(profiles)
+		if err != nil {
+			continue
+		}
+		rootDB := filepath.Join(home, dbName)
+		if !isFile(rootDB) {
+			rootDB = ""
+		}
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), ".") {
+				add(filepath.Join(profiles, e.Name()), rootDB)
+			}
+		}
+	}
 	return srcs, nil
+}
+
+// sessionIDs returns the session ids of one state database.
+func sessionIDs(ctx context.Context, path string) (map[string]bool, error) {
+	db, err := openReadOnly(path)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT id FROM sessions`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make(map[string]bool)
+	for rows.Next() {
+		var id sql.NullString
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids[strings.TrimSpace(id.String)] = true
+	}
+	return ids, rows.Err()
 }
 
 // ckptState is the incremental gate persisted in the checkpoint. Level 1: the
@@ -181,6 +245,15 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 	}
 	defer db.Close()
 
+	// An old profile clone can hold a copy of the root sessions. The root
+	// database owns them; two sources for one key would count them again.
+	var owned map[string]bool
+	if root := src.Meta[metaRootDB]; root != "" {
+		if owned, err = sessionIDs(ctx, root); err != nil {
+			return adapter.Observation{}, fmt.Errorf("hermes: read %s: %w", root, err)
+		}
+	}
+
 	rows, err := db.QueryContext(ctx, sessionsQuery)
 	if err != nil {
 		if strings.Contains(err.Error(), "no such table: sessions") || strings.Contains(err.Error(), "no such column:") {
@@ -213,6 +286,9 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 			continue
 		}
 
+		if owned[id] {
+			continue
+		}
 		hash := rowHash(id, mdl, provider.String, startedAt.String, endedAt.String,
 			input.Int64, output.Int64, cacheRead.Int64, cacheWrite.Int64, reason.Int64)
 		gate.Sessions[id] = hash
@@ -263,9 +339,18 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 		return adapter.Observation{Snapshots: snaps}, fmt.Errorf("hermes: iterate %s: %w", src.Path, err)
 	}
 
+	rows.Close()
+
+	aux, auxSkipped, err := collectAux(ctx, db, src.Path, owned, prev.Sessions, gate.Sessions)
+	snaps = append(snaps, aux...)
+	skipped += auxSkipped
+	if err != nil {
+		return adapter.Observation{Snapshots: snaps}, err
+	}
+
 	obs := adapter.Observation{Snapshots: snaps}
 	if skipped > 0 {
-		return obs, fmt.Errorf("hermes: %w: skipped %d malformed session row(s) in %s", adapter.ErrSourceFormat, skipped, src.Path)
+		return obs, fmt.Errorf("hermes: %w: skipped %d malformed row(s) in %s", adapter.ErrSourceFormat, skipped, src.Path)
 	}
 	if stateJSON, err := json.Marshal(gate); err == nil {
 		obs.Checkpoint = &model.SourceCheckpoint{
@@ -273,6 +358,82 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 		}
 	}
 	return obs, nil
+}
+
+// collectAux emits the auxiliary usage cells that changed since the last cycle.
+// A database without the task column (before Hermes 0.19.0) has no such usage.
+func collectAux(ctx context.Context, db *sql.DB, path string, owned map[string]bool, prev, next map[string]string) ([]model.AggregateSnapshot, int, error) {
+	var hasTask bool
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) > 0 FROM pragma_table_info('session_model_usage') WHERE name = 'task'`).Scan(&hasTask); err != nil {
+		return nil, 0, fmt.Errorf("hermes: inspect %s: %w", path, err)
+	}
+	if !hasTask {
+		return nil, 0, nil
+	}
+	rows, err := db.QueryContext(ctx, auxQuery)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such column:") {
+			err = fmt.Errorf("%w: %w", adapter.ErrSourceFormat, err)
+		}
+		return nil, 0, fmt.Errorf("hermes: query %s: %w", path, err)
+	}
+	defer rows.Close()
+
+	now := time.Now().UTC()
+	var snaps []model.AggregateSnapshot
+	var skipped int
+	for rows.Next() {
+		var (
+			id, task, mdl, provider, lastSeen    sql.NullString
+			input, output, cRead, cWrite, reason sql.NullInt64
+		)
+		if err := rows.Scan(&id, &task, &mdl, &provider, &lastSeen,
+			&input, &output, &cRead, &cWrite, &reason); err != nil {
+			skipped++
+			continue
+		}
+		session := strings.TrimSpace(id.String)
+		if session == "" {
+			skipped++
+			continue
+		}
+		if owned[session] {
+			continue
+		}
+		key := strings.Join([]string{session, "aux", task.String, provider.String, mdl.String}, "/")
+		hash := rowHash(key, mdl.String, provider.String, lastSeen.String, "",
+			input.Int64, output.Int64, cRead.Int64, cWrite.Int64, reason.Int64)
+		next[key] = hash
+		if prev[key] == hash {
+			continue
+		}
+		obs := parseTime(lastSeen.String)
+		if obs.IsZero() {
+			obs = now
+		}
+		s := model.AggregateSnapshot{
+			Tool:                model.ToolHermes,
+			Key:                 key,
+			Model:               strings.TrimSpace(mdl.String),
+			Provider:            strings.TrimSpace(provider.String),
+			SessionID:           session,
+			Project:             metaProject,
+			ObservedTime:        obs,
+			InputTokens:         adapter.NonNeg(input.Int64),
+			OutputTokens:        adapter.NonNeg(output.Int64),
+			CacheCreationTokens: adapter.NonNeg(cWrite.Int64),
+			CacheReadTokens:     adapter.NonNeg(cRead.Int64),
+			ReasoningTokens:     adapter.NonNeg(reason.Int64),
+			SourcePath:          path,
+			Raw:                 rawJSON(provider.String, ""),
+		}
+		s.TotalTokens = s.InputTokens + s.OutputTokens + s.CacheCreationTokens + s.CacheReadTokens
+		snaps = append(snaps, s)
+	}
+	if err := rows.Err(); err != nil {
+		return snaps, skipped, fmt.Errorf("hermes: iterate %s: %w", path, err)
+	}
+	return snaps, skipped, nil
 }
 
 // rowHash fingerprints one session row's read columns. FNV-1a is sufficient:
