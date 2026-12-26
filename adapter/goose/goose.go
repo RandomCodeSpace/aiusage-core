@@ -209,13 +209,17 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 // the two, and equal stamps mean the database cannot hold anything new and is
 // not even opened. Messages carries the SECOND watermark — activity comes from
 // a different table than usage and advances independently — while the ledger
-// watermark rides the checkpoint's own Watermark field.
+// watermark rides the checkpoint's own Watermark field. LastCalls is the
+// created_timestamp of the last tool call read per session; it is nil in a
+// checkpoint of an older version (see activityQuery).
 type ckptState struct {
 	DBSize   int64 `json:"dbSize"`
 	DBMTime  int64 `json:"dbMtime"`
 	WALSize  int64 `json:"walSize"`
 	WALMTime int64 `json:"walMtime"`
 	Messages int64 `json:"messages,omitempty"`
+
+	LastCalls map[string]int64 `json:"lastCalls"`
 }
 
 // sameFiles reports whether both file stamps match, i.e. nothing has been
@@ -256,12 +260,14 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 
 	usageMark := int64(0)
 	msgMark := int64(0)
+	var last map[string]int64
 	if cp != nil {
 		usageMark = cp.Watermark
 		if cp.State != "" {
 			var prev ckptState
 			if err := json.Unmarshal([]byte(cp.State), &prev); err == nil {
 				msgMark = prev.Messages
+				last = prev.LastCalls
 				if prev.sameFiles(gate) {
 					return adapter.Observation{}, nil // untouched db: keep the stored checkpoint
 				}
@@ -282,15 +288,17 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 
 	obs := adapter.Observation{Events: events}
 	msgConsumed := msgMark
-	if calls, consumed, ok := collectActivity(ctx, db, src.Path, msgMark); ok {
+	if calls, consumed, next, ok := collectActivity(ctx, db, src.Path, msgMark, usageMark, last); ok {
 		obs.Activity = calls
 		msgConsumed = consumed
+		last = next
 	} else {
 		clean = false // activity read broke: do not gate the db shut behind it
 	}
 
 	if clean {
 		gate.Messages = msgConsumed
+		gate.LastCalls = last
 		state, merr := json.Marshal(gate)
 		if merr == nil {
 			obs.Checkpoint = &model.SourceCheckpoint{
