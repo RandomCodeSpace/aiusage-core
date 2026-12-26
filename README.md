@@ -23,7 +23,7 @@ cross-build coverage, and accounting guarantees, and the
 [security policy](SECURITY.md) for reporting and trust boundaries.
 
 ```sh
-go get github.com/RandomCodeSpace/aiusage-core@v0.1.2
+go get github.com/RandomCodeSpace/aiusage-core@latest
 ```
 
 ## Embed a collector
