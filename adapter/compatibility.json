@@ -417,7 +417,7 @@
         {
           "name": "split-identity",
           "package": "./adapter/hermes",
-          "test": "TestLive111ProfilesAndAuxiliaryUsage"
+          "test": "TestSessionCopiesCountOnce"
         },
         {
           "name": "cumulative-vs-event",

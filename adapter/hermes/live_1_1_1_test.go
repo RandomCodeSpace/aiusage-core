@@ -20,8 +20,14 @@ import (
 const (
 	live111Root    = "local-015f1cb64c3d020d9b1d6c2fdce2b954ab7ce998f28ae8e0a054f784d35bd236"
 	live111Profile = "local-ba356c3365c3ff20ef75b6a18850daf3bbc8fa2c3ca03bf0540a3d6f26f2587a"
-	live111Aux     = live111Profile + "/aux/title_generation/custom/glm-5.3-flash"
+	live111Aux     = live111Profile + `/aux/["title_generation","custom","glm-5.3-flash"]`
 )
+
+type cell111 struct {
+	key, session, model, db         string
+	input, output, cacheRead, total int64
+	observed                        float64
+}
 
 // live111DB replaces the database in home with one 1.1.1 capture and returns
 // its path.
@@ -85,43 +91,47 @@ func TestLive111ProfilesAndAuxiliaryUsage(t *testing.T) {
 		input, output, cacheRead, total int64
 		observed                        float64
 	}
-	check := func(source adapter.Source, want ...cell) {
+	// One source covers the home and its profiles.
+	source := func() adapter.Source {
 		t.Helper()
-		obs, err := a.Collect(ctx, source)
+		srcs, err := a.Discover(ctx, cfg)
+		if err != nil || len(srcs) != 1 || srcs[0].Path != filepath.Join(root, dbName) {
+			t.Fatalf("sources = %+v, %v", srcs, err)
+		}
+		return srcs[0]
+	}
+	check := func(want ...cell111) {
+		t.Helper()
+		obs, err := a.Collect(ctx, source())
 		if err != nil || len(obs.Snapshots) != len(want) || len(obs.Events)+len(obs.Activity)+len(obs.TurnContexts) != 0 {
 			t.Fatalf("observation = %+v, %v", obs, err)
 		}
 		for i, w := range want {
 			s := obs.Snapshots[i]
 			at := time.Unix(0, int64(w.observed*1e9))
-			if s.Key != w.key || s.SessionID != w.session || s.Tool != model.ToolHermes || s.Model != w.model || s.Provider != "custom" || s.Project != "hermes" || s.SourcePath != source.Path ||
+			if s.Key != w.key || s.SessionID != w.session || s.Tool != model.ToolHermes || s.Model != w.model || s.Provider != "custom" || s.Project != "hermes" || s.SourcePath != filepath.Join(root, w.db) ||
 				s.InputTokens != w.input || s.OutputTokens != w.output || s.CacheReadTokens != w.cacheRead || s.CacheCreationTokens != 0 || s.ReasoningTokens != 0 || s.TotalTokens != w.total || s.ObservedTime.Sub(at).Abs() > time.Microsecond {
 				t.Fatalf("snapshot %d = %+v, want %+v", i, s, w)
 			}
 		}
 	}
-	sources := func(want int) []adapter.Source {
-		t.Helper()
-		srcs, err := a.Discover(ctx, cfg)
-		if err != nil || len(srcs) != want {
-			t.Fatalf("sources = %+v, %v", srcs, err)
-		}
-		return srcs
+	workDB := filepath.Join("profiles", "work", dbName)
+	profileCells := []cell111{
+		{live111Profile, live111Profile, "glm-5.3-flash:cloud", workDB, 3752, 23, 0, 3775, 1798310931.8397317},
+		{live111Aux, live111Profile, "glm-5.3-flash", workDB, 242, 13, 0, 255, 1798310878.4574072},
 	}
 
-	check(sources(1)[0], cell{live111Root, live111Root, "glm-5.3-flash:cloud", 3638, 86, 3072, 6796, 1798310767.3968782})
+	check(cell111{live111Root, live111Root, "glm-5.3-flash:cloud", dbName, 3638, 86, 3072, 6796, 1798310767.3968782})
 	run(1)
 	run(0)
 
 	live111DB(t, work, "profile")
-	check(sources(2)[1],
-		cell{live111Profile, live111Profile, "glm-5.3-flash:cloud", 3752, 23, 0, 3775, 1798310931.8397317},
-		cell{live111Aux, live111Profile, "glm-5.3-flash", 242, 13, 0, 255, 1798310878.4574072})
+	check(append([]cell111{{live111Root, live111Root, "glm-5.3-flash:cloud", dbName, 3638, 86, 3072, 6796, 1798310767.3968782}}, profileCells...)...)
 	run(2)
 	run(0)
 
 	live111DB(t, root, "after")
-	check(sources(2)[0], cell{live111Root, live111Root, "glm-5.3-flash:cloud", 3882, 115, 6272, 10269, 1798310831.3983579})
+	check(append([]cell111{{live111Root, live111Root, "glm-5.3-flash:cloud", dbName, 3882, 115, 6272, 10269, 1798310831.3983579}}, profileCells...)...)
 	run(1)
 	run(0)
 	// The same rows again, past the file stamp gate.
