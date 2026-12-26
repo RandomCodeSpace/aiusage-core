@@ -223,7 +223,7 @@ func TestCanceledPassKeepsOnlyCompleteSources(t *testing.T) {
 		return obs, nil
 	}
 	stats, err := RunOnce(ctx, adapter.NewRegistry(ad), st, adapter.DiscoverConfig{})
-	if !errors.Is(err, context.Canceled) || !stats.Canceled || stats.EventsInserted != 1 {
+	if !errors.Is(err, context.Canceled) || !stats.Canceled || stats.EventsInserted != 1 || stats.SourcesFailed != 1 {
 		t.Fatalf("canceled pass: %+v, %v", stats, err)
 	}
 	if events, _ := groupTotals(t, st); events != 1 {
@@ -247,4 +247,39 @@ func TestRepeatedSourceReadsItsPendingCheckpoint(t *testing.T) {
 	if stats, err := RunOnce(context.Background(), adapter.NewRegistry(ad), st, adapter.DiscoverConfig{}); err != nil || len(stats.Errors) != 0 || reads != 2 {
 		t.Fatalf("reads=%d stats=%+v err=%v", reads, stats, err)
 	}
+}
+
+// An error that a flush reports belongs to the earlier source, not to the
+// healthy source that caused the flush.
+func TestFlushErrorIsNotCountedForTheNextSource(t *testing.T) {
+	bad := func(path string) adapter.Observation {
+		poison := cycleEvent("poison", model.ToolCodex, refDay, 10)
+		poison.InputTokens = -1
+		return adapter.Observation{
+			Events:     []model.UsageEvent{cycleEvent("good", model.ToolCodex, refDay, 10), poison},
+			Checkpoint: &model.SourceCheckpoint{Tool: model.ToolCodex, SourcePath: path},
+		}
+	}
+	t.Run("own transaction", func(t *testing.T) {
+		first := &groupAdapter{fakeAdapter: fakeAdapter{id: model.ToolCodex, class: model.EventLevel}, paths: []string{"a"}}
+		first.read = func(path string, _ *model.SourceCheckpoint) (adapter.Observation, error) { return bad(path), nil }
+		empty := &fakeAdapter{id: model.ToolClaudeCode, class: model.EventLevel, emit: func(int) adapter.Observation { return adapter.Observation{} }}
+		stats, err := RunOnce(context.Background(), adapter.NewRegistry(first, empty), realStore(t), adapter.DiscoverConfig{}, WithClaudeReconciliation())
+		if err != nil || len(stats.Errors) != 1 || stats.EventsInserted != 1 || stats.SourcesFailed != 0 {
+			t.Fatalf("stats=%+v err=%v", stats, err)
+		}
+	})
+	t.Run("repeated source", func(t *testing.T) {
+		ad := &groupAdapter{fakeAdapter: fakeAdapter{id: model.ToolCodex, class: model.EventLevel}, paths: []string{"a", "a"}}
+		ad.read = func(path string, cp *model.SourceCheckpoint) (adapter.Observation, error) {
+			if cp != nil {
+				return adapter.Observation{}, nil
+			}
+			return bad(path), nil
+		}
+		stats, err := RunOnce(context.Background(), adapter.NewRegistry(ad), realStore(t), adapter.DiscoverConfig{})
+		if err != nil || len(stats.Errors) != 1 || stats.EventsInserted != 1 || stats.SourcesFailed != 0 {
+			t.Fatalf("stats=%+v err=%v", stats, err)
+		}
+	})
 }

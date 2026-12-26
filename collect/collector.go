@@ -321,13 +321,13 @@ func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.Di
 				return stats, err
 			}
 			stats.Sources++
-			errsBefore := len(stats.Errors)
-			progressed := false
-
 			// A pending checkpoint of this source must be visible to its next read.
 			if group != nil && group.holds(src) {
 				group.flush(ctx, &stats)
 			}
+			// After the flush, which can report errors of earlier sources.
+			errsBefore := len(stats.Errors)
+			progressed := false
 
 			var obs adapter.Observation
 			var err error
@@ -357,6 +357,7 @@ func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.Di
 				evCp = nil
 			}
 
+			failed := len(stats.Errors) > errsBefore
 			// A source without snapshots joins the group: one commit, and so
 			// one disk sync, for many sources. Nothing holds the write lock
 			// while the next source is parsed.
@@ -365,13 +366,17 @@ func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.Di
 				// so drop this source here; the next pass reads it again.
 				if err := ctx.Err(); err != nil {
 					stats.Canceled = true
+					if failed {
+						stats.SourcesFailed++
+					}
 					return stats, err
 				}
-				group.add(ctx, &stats, ad.ID(), src.Path, obs, stampObservation(obs, observedAt, evCp, o.pricer), len(stats.Errors) > errsBefore)
+				group.add(ctx, &stats, ad.ID(), src.Path, obs, stampObservation(obs, observedAt, evCp, o.pricer), failed)
 				continue
 			}
 			if group != nil {
 				group.flush(ctx, &stats)
+				errsBefore = len(stats.Errors) // Not errors of this source.
 			}
 
 			// ApplyBatch commits per-row: a non-nil error may accompany a
@@ -419,7 +424,7 @@ func RunOnce(ctx context.Context, reg *adapter.Registry, st Store, dc adapter.Di
 				progressed = true
 			}
 
-			if len(stats.Errors) > errsBefore && !progressed {
+			if (failed || len(stats.Errors) > errsBefore) && !progressed {
 				stats.SourcesFailed++
 			}
 		}

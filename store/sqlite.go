@@ -464,6 +464,11 @@ func (l *Ledger) ApplyBatches(ctx context.Context, batches []ObservationBatch) (
 		return nil, fmt.Errorf("store: begin tx: %w", err)
 	}
 	defer tx.Rollback()
+	// Take the write lock once, before the first batch. Without this, each batch
+	// of the group waits for the full busy timeout while another writer is active.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM source_checkpoints WHERE 0`); err != nil {
+		return nil, fmt.Errorf("store: lock ledger: %w", err)
+	}
 	out := make([]BatchResult, len(batches))
 	for i, b := range batches {
 		if _, err := tx.ExecContext(ctx, `SAVEPOINT batch`); err != nil {

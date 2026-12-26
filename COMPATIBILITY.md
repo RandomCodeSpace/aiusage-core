@@ -132,6 +132,8 @@ without it gets one `ApplyBatch` call for each source, as before.
 - A crash before the commit loses the whole group: rows and checkpoints together.
   The next pass reads these sources again. No row is lost that a checkpoint
   covers, and no row counts twice.
+- A group waits one busy timeout for the write lock. If another writer keeps the
+  lock for longer, the whole group fails and the next pass reads it again.
 
 If a source file is deleted after the crash and before the next pass, the usage
 that was in the lost group cannot be recovered. This is accepted. The same loss

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -42,5 +43,45 @@ func TestApplyBatchesIsolatesAFailedBatch(t *testing.T) {
 	cancel()
 	if _, err := st.ApplyBatches(done, []ObservationBatch{b("d", "codex")}); err == nil {
 		t.Fatal("canceled group reported success")
+	}
+}
+
+func TestApplyBatchesWaitsOnceForTheWriteLock(t *testing.T) {
+	st := openTemp(t)
+	ctx := context.Background()
+	const timeout = 100 * time.Millisecond
+	st.db.SetMaxOpenConns(1) // The pragma applies to one connection.
+	if _, err := st.db.Exec(`PRAGMA busy_timeout=100`); err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(st.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	lock, err := other.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	if _, err := lock.Exec(`UPDATE schema_meta SET value=value`); err != nil {
+		t.Fatal(err)
+	}
+	batches := make([]ObservationBatch, 50)
+	for i := range batches {
+		batches[i].Checkpoint = &model.SourceCheckpoint{Tool: "codex", SourcePath: fmt.Sprint(i)}
+	}
+	start := time.Now()
+	if res, err := st.ApplyBatches(ctx, batches); err == nil || res != nil {
+		t.Fatalf("locked ledger: %+v, %v", res, err)
+	}
+	if waited := time.Since(start); waited > 20*timeout {
+		t.Fatalf("waited %v for one lock with a timeout of %v", waited, timeout)
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := st.ApplyBatches(ctx, batches); err != nil || len(res) != len(batches) {
+		t.Fatalf("after the lock: %v", err)
 	}
 }
