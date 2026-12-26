@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"01a2b3da-98ea-7292-bb6e-e53b484b83ec","timestamp":"2026-12-26T19:36:17.386Z","cwd":"/workspace/project"}
+{"type":"model_change","id":"4ab0bec8","parentId":null,"timestamp":"2026-12-26T19:36:17.388Z","provider":"stub","modelId":"stub-model"}
+{"type":"thinking_level_change","id":"a129bbeb","parentId":"4ab0bec8","timestamp":"2026-12-26T19:36:17.388Z","thinkingLevel":"off"}
+{"type":"message","id":"157c94e5","parentId":"a129bbeb","timestamp":"2026-12-26T19:36:17.390Z","message":{"role":"system","timestamp":1798313777389,"content":"redacted-content"}}
+{"type":"message","id":"e35fec22","parentId":"157c94e5","timestamp":"2026-12-26T19:36:17.390Z","message":{"role":"user","timestamp":1798313777389,"content":[{"type":"text","text":"redacted-content"}]}}
+{"type":"message","id":"9eb68e75","parentId":"e35fec22","timestamp":"2026-12-26T19:36:17.404Z","message":{"role":"assistant","api":"openai-completions","provider":"stub","model":"stub-model","responseId":"chatcmpl-n5","stopReason":"stop","rawStopReason":"stop","thinkingLevel":"off","usage":{"input":1005,"output":105,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":1110,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0,"totalFromProvider":false}},"timestamp":1798313777391,"durationMs":14,"content":[{"type":"text","text":"redacted-content"}]}}

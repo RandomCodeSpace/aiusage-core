@@ -1161,19 +1161,70 @@
     {
       "tool": "pi",
       "harness": "Pi Coding Agent",
-      "version": "0.84.2",
-      "captured_at": "2026-09-12T16:06:30.105847Z",
+      "version": "1.12.0",
+      "captured_at": "2026-12-26T18:46:43.139Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Use existing sole ollama/gemma4:31b-cloud config copied into private temporary PI_CODING_AGENT_DIR; separate session directory and empty cwd with one sample file. PI_TELEMETRY=0; --offline --no-extensions --no-skills --no-prompt-templates --no-context-files --no-themes --no-approve --tools read --print --mode json, bounded custom system prompt; one read turn, then --fork of that exact temporary session and a second read turn. Each process has 55 second wall timeout.",
-        "Replay actual before/after captures with TestLiveCaptureReplayAndExactAccounting; verify required-anchor recovery and unknown-field/constructed-reasoning cases in the same owning package."
+        "Install @earendil-works/pi-coding-agent@1.12.0 from npm into a new directory and run it with Node 24. Use a temporary HOME, PI_CODING_AGENT_DIR, PI_CODING_AGENT_SESSION_DIR and working directory. Point the provider ollama at a local proxy in front of Ollama that logs only token counters. Set rates in models.json so that Pi writes a cost.",
+        "Read a small file in one prompt. Continue the session with a tool that makes its own model request and with a bash call that waits for the prompt cache refresh. Fork the session with --fork, run a codemode script that calls read two times, and compact the fork.",
+        "Copy the session file after each step. Replay with TestLive1120CacheWarmForkAndCompaction and compare with the proxy log. See adapter/pi/testdata/pi-1.12.0/provenance.md.",
+        "Run Pi 1.12.0 one more time, isolated in the same way, against a local openai-completions stub that reports nonzero reasoning, cache read and cache write tokens. Check the result with TestWriter1120ReasoningIsInsideOutput.",
+        "Run Pi 1.12.0 two more times against a local stub with a temporary extension tool that starts a stored child session. The tool reports the child usage once as the result usage and once with pi.appendUsage. Check that the child request counts once with TestChildSessionUsageCountsOnce."
       ],
-      "sanitization": "Primary stable IDs, counters, timestamps, model/provider and ordering remain exact. Content and project/parent paths are scrubbed. Source and fixture hashes, exact writer reasoning excerpts, and bounded recipes are recorded in adapter/pi/testdata/live-2026-09-12/provenance.json. Live reasoning is zero or omitted; TestLiveCaptureUnknownFieldsAndConstructedReasoning is the separately labeled nonzero edge proof.",
+      "sanitization": "Ids, order, times, models, counters and costs are original. Text, tool arguments, tool results and paths are placeholders, and fields that the adapter does not read are removed. The cost is calculated by Pi at the configured rates, which are not real prices. Hashes are in adapter/pi/testdata/pi-1.12.0/provenance.md. The 0.84.2 fixture keeps its own provenance.json. Live reasoning is zero or absent in every live fixture, because Ollama reports no reasoning count. The reasoning flag on the first surface does not come from that live fixture. It rests on the real Pi 1.12.0 writer, run against a local stub with stub counters (reasoning 120 inside output 500): fixture adapter/pi/testdata/pi-1.12.0/writer-1.12.0-reasoning.jsonl, test TestWriter1120ReasoningIsInsideOutput. The adapter counts 14508 of the 14601 tokens of the capture. The other 93 are in toolResult.message.usage, which is excluded because the same request can also be in a child session file: fixtures adapter/pi/testdata/pi-1.12.0/writer-nested (real Pi 1.12.0 writer, stub counters), test TestChildSessionUsageCountsOnce.",
       "surfaces": [
         {
-          "name": "primary session JSONL with actual fork",
+          "name": "session JSONL with a prompt cache refresh (1.12.0)",
+          "origin": "live",
+          "fixture": "adapter/pi/testdata/pi-1.12.0/after.jsonl",
+          "package": "./adapter/pi",
+          "oracle": "TestLive1120CacheWarmForkAndCompaction",
+          "discriminator": "session header version 3, assistant message usage, and a usage entry with kind cache_warm",
+          "required_anchors": [
+            "type=session",
+            "id",
+            "timestamp",
+            "cwd",
+            "message.usage",
+            "usage"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": true,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": true
+          }
+        },
+        {
+          "name": "forked session JSONL with nested calls and a compaction (1.12.0)",
+          "origin": "live",
+          "fixture": "adapter/pi/testdata/pi-1.12.0/fork.jsonl",
+          "package": "./adapter/pi",
+          "oracle": "TestLive1120CacheWarmForkAndCompaction",
+          "discriminator": "header with parentSession, copied entries with the same ids, nestedCalls on a tool result, and usage on a compaction entry",
+          "required_anchors": [
+            "type=session",
+            "id",
+            "timestamp",
+            "cwd",
+            "message.usage",
+            "usage"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": true,
+            "joined_activity": true,
+            "unattributed_activity": true,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "primary session JSONL with actual fork (written by 0.84.2)",
           "origin": "live",
           "fixture": "adapter/pi/testdata/live-2026-09-12/pi-after-fork.jsonl",
           "package": "./adapter/pi",
@@ -1192,7 +1243,7 @@
             "joined_activity": true,
             "unattributed_activity": false,
             "turn_context": false,
-            "reasoning": true
+            "reasoning": false
           }
         }
       ],
@@ -1200,11 +1251,11 @@
         {
           "name": "split-identity",
           "package": "./adapter/pi",
-          "test": "TestForkedSessionCollapsesToTheSameKeys"
+          "test": "TestLive1120CacheWarmForkAndCompaction"
         },
         {
           "name": "cumulative-vs-event",
-          "not_applicable": "Pi usage is stored on individual message, compaction, and branch-summary entries rather than a running export."
+          "not_applicable": "Pi usage is stored on individual message, usage, compaction, and branch-summary entries rather than a running export."
         },
         {
           "name": "assigned-not-accumulated",
@@ -1217,19 +1268,133 @@
     {
       "tool": "openclaw",
       "harness": "OpenClaw",
-      "version": "2026.7.1-2 (0790d9f)",
-      "captured_at": "2026-09-12T16:08:25.760564Z",
+      "version": "2026.12.21 (65b513a)",
+      "captured_at": "2026-12-26T18:53:05.165Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Copy existing configured ollama-cloud/gemma4:31b selection into private temporary OPENCLAW_CONFIG_PATH/STATE_DIR/AGENT_DIR; keep existing OLLAMA_API_KEY in process environment, no credential value copied to fixtures. New agent/workspace and UUID session; skipBootstrap true, skills empty, tools.allow=[read], plugins.allow=[ollama]. agent --local --json --agent capture --session-id <new UUID> --timeout 45 --message-file <temporary prompt> twice; 55 second process timeout. No deliver, channel, reply target or existing session used.",
-        "Replay actual before/after captures with TestLiveCaptureReplayAndExactAccounting; verify required-anchor recovery and unknown-field/constructed-reasoning cases in the same owning package."
+        "Install openclaw@2026.12.21 from npm into a new directory and run it with Node 26. Use a temporary HOME, OPENCLAW_STATE_DIR, OPENCLAW_CONFIG_PATH and working directory, no channel and no daemon. Point the provider ollama at a local proxy in front of Ollama that logs only token counters.",
+        "Run turns in one session with openclaw agent --local; two of them read a small file and the last one writes a long answer. Use a temporary gateway on a loopback port only for a session fork, a compaction, and the cold archive. For the archive, move the times in a copy of the database back by 40 days and set the archive age to 2 days.",
+        "Save each state with the SQLite backup API, WAL included. Replay with TestLive20261221AgentDatabase and TestLive20261221ColdArchive and compare with the proxy log. See adapter/pi/testdata/openclaw-2026.12.21/provenance.md.",
+        "Run OpenClaw 2026.12.21 one more time, isolated in the same way, against a local openai-completions stub that reports nonzero reasoning, cache read and cache write tokens. Check the result with TestWriter20261221ReasoningIsInsideOutput."
       ],
-      "sanitization": "Primary stable IDs, counters, timestamps, model/provider and ordering remain exact. Content and project/parent paths are scrubbed. Source and fixture hashes, exact writer reasoning excerpts, and bounded recipes are recorded in adapter/pi/testdata/live-2026-09-12/provenance.json. Live reasoning is zero or omitted; TestLiveCaptureUnknownFieldsAndConstructedReasoning is the separately labeled nonzero edge proof. Exact-writer reasoningTokens fallback is covered by TestOpenClawReasoningFieldAlias. Existing reasoning has priority, including zero; original dedup keys are preserved and existing ledger reasoning is not backfilled.",
+      "sanitization": "Table statements, ids, order, times, models and counters are original. Text, tool arguments, tool results and paths are placeholders. The compressed row and the archive are compressed again after this step, so the archive has a new hash and name. Other tables are excluded. Hashes are in adapter/pi/testdata/openclaw-2026.12.21/provenance.md. The 2026.7.1-2 fixture keeps its own provenance.json. Live reasoning is zero or absent in every live fixture, because Ollama reports no reasoning count. The reasoning flag on the first surface does not come from that live fixture. It rests on the real OpenClaw 2026.12.21 writer, run against a local stub with stub counters (reasoning 120 inside output 500): fixture adapter/pi/testdata/openclaw-2026.12.21/writer-2026.12.21-reasoning.sql, test TestWriter20261221ReasoningIsInsideOutput.",
       "surfaces": [
         {
-          "name": "primary session JSONL with actual append and excluded trajectory sidecar",
+          "name": "agent SQLite database with a compaction (2026.12.21)",
+          "origin": "live",
+          "fixture": "adapter/pi/testdata/openclaw-2026.12.21/growth.sql",
+          "package": "./adapter/pi",
+          "oracle": "TestLive20261221AgentDatabase",
+          "discriminator": "agents/<id>/agent/openclaw-agent.sqlite; plain transcript_events rows and a custom entry openclaw.compaction-attempt",
+          "required_anchors": [
+            "transcript_events",
+            "session_id",
+            "seq",
+            "event_json",
+            "type=session",
+            "id",
+            "timestamp",
+            "cwd",
+            "message.usage",
+            "data.usage"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": true
+          }
+        },
+        {
+          "name": "agent SQLite database with a forked session (2026.12.21)",
+          "origin": "live",
+          "fixture": "adapter/pi/testdata/openclaw-2026.12.21/fork.sql",
+          "package": "./adapter/pi",
+          "oracle": "TestLive20261221AgentDatabase",
+          "discriminator": "second session_id whose header has inheritedThrough and whose entries keep the ids of the parent",
+          "required_anchors": [
+            "transcript_events",
+            "session_id",
+            "seq",
+            "event_json",
+            "type=session",
+            "id",
+            "timestamp",
+            "cwd",
+            "message.usage"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "agent SQLite database with a compressed row (2026.12.21)",
+          "origin": "live",
+          "fixture": "adapter/pi/testdata/openclaw-2026.12.21/compressed.sql",
+          "package": "./adapter/pi",
+          "oracle": "TestLive20261221AgentDatabase",
+          "discriminator": "transcript_events row with event_zstd and without event_json",
+          "required_anchors": [
+            "transcript_events",
+            "session_id",
+            "seq",
+            "event_json",
+            "type=session",
+            "id",
+            "timestamp",
+            "cwd",
+            "message.usage",
+            "event_zstd"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "agent SQLite database with a cold archive file (2026.12.21)",
+          "origin": "live",
+          "fixture": "adapter/pi/testdata/openclaw-2026.12.21/cold.sql",
+          "package": "./adapter/pi",
+          "oracle": "TestLive20261221ColdArchive",
+          "discriminator": "session_transcript_cold_archives row that names a file in sessions/cold",
+          "required_anchors": [
+            "transcript_events",
+            "session_transcript_cold_archives",
+            "generation",
+            "archive_name",
+            "archive_sha256",
+            "archive_bytes",
+            "event_count",
+            "last_seq",
+            "kind=event",
+            "row.seq",
+            "row.event_json"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "primary session JSONL with actual append and excluded trajectory sidecar (written by 2026.7.1-2)",
           "origin": "live",
           "fixture": "adapter/pi/testdata/live-2026-09-12/openclaw-after.jsonl",
           "package": "./adapter/pi",
@@ -1248,14 +1413,15 @@
             "joined_activity": true,
             "unattributed_activity": false,
             "turn_context": false,
-            "reasoning": true
+            "reasoning": false
           }
         }
       ],
       "traps": [
         {
           "name": "split-identity",
-          "not_applicable": "The supported primary session stream exposes one stable entry identity per billable response."
+          "package": "./adapter/pi",
+          "test": "TestLive20261221AgentDatabase"
         },
         {
           "name": "cumulative-vs-event",

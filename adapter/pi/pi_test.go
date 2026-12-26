@@ -581,6 +581,12 @@ func TestCacheWrite1hIsSplitOutForPricing(t *testing.T) {
 // `.message.usage` position an assistant turn's usage sits in, so a parser that
 // keyed on the field rather than the ROLE would bill a tool result as an API
 // call.
+//
+// The usage can be real spend, but Pi does not say where else it is stored. A
+// tool that runs a sub-agent in its own session reports the same tokens here and
+// in the child session file, and both files are read. Nothing in the result
+// marks this case; see TestChildSessionUsageCountsOnce. The result also names no
+// model. So a request that a tool sends without a session stays uncounted.
 func TestToolResultUsageIsNeverAnEvent(t *testing.T) {
 	dir := t.TempDir()
 	writeSession(t, dir, "s.jsonl", []string{

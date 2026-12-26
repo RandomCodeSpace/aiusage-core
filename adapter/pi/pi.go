@@ -11,12 +11,17 @@
 //	          (or ${PI_CODING_AGENT_SESSION_DIR} used directly as the sessions dir)
 //	OpenClaw: ${OPENCLAW_STATE_DIR:-${OPENCLAW_HOME:-~}/.openclaw}/agents/<id>/sessions/<uuid>.jsonl
 //
+// OpenClaw 2026.8.1 and later writes the same entries as rows of a SQLite
+// database, agents/<id>/agent/openclaw-agent.sqlite. openclawdb.go reads it.
+//
 // Line 1 is the session header (`{"type":"session","id":<uuid>,"cwd":...}`).
 // Every later line is an entry with its own `id` and a `parentId`, forming a
-// tree; branching appends rather than rewrites. Token usage lives on three
+// tree; branching appends rather than rewrites. Token usage lives on these
 // entry kinds: `message` entries whose `.message.role == "assistant"` carry
 // `.message.usage`, and `compaction` / `branch_summary` entries carry the usage
-// of the LLM call that produced the summary.
+// of the LLM call that produced the summary. Pi 0.86.0 adds `usage` entries for
+// prompt cache refreshes, and OpenClaw keeps compaction usage in a `custom`
+// entry.
 //
 // TOKEN SEMANTICS, read off pi-ai's own normalisers rather than guessed:
 // `input`, `output`, `cacheRead` and `cacheWrite` are DISJOINT (the OpenAI path
@@ -118,6 +123,17 @@ const (
 	// It must never be read: see the doc comment on excluded().
 	trajectorySuffix = ".trajectory.jsonl"
 	jsonlSuffix      = ".jsonl"
+	// agentDBName is OpenClaw's database for one agent. Since 2026.8.1 it holds
+	// the transcripts; see openclawdb.go.
+	agentDBName = "openclaw-agent.sqlite"
+
+	// cacheWarmKind is the kind of a Pi usage entry for a prompt cache refresh.
+	cacheWarmKind = "cache_warm"
+	// compactionAttemptType names the custom entry that holds the usage of an
+	// OpenClaw compaction request. The compaction entry itself has no usage.
+	compactionAttemptType = "openclaw.compaction-attempt"
+	// nestedToolType names the message that records a tool call from a tool.
+	nestedToolType = "openclaw.nested-tool.v1"
 )
 
 // Adapter reads one harness's pi-format session transcripts. Read-only: it
@@ -291,7 +307,8 @@ func (a Adapter) scan(ctx context.Context, root string, seen map[string]struct{}
 			return nil
 		}
 		name := strings.ToLower(d.Name())
-		if !strings.HasSuffix(name, jsonlSuffix) || excluded(name) {
+		isDB := a.tool == model.ToolOpenClaw && d.Name() == agentDBName
+		if !isDB && (!strings.HasSuffix(name, jsonlSuffix) || excluded(name)) {
 			return nil
 		}
 		if !adapter.WalkEntryIsFile(d, path) {
@@ -305,11 +322,15 @@ func (a Adapter) scan(ctx context.Context, root string, seen map[string]struct{}
 			return nil
 		}
 		seen[abs] = struct{}{}
+		label := a.tool + " session " + adapter.FileStem(path)
+		if isDB {
+			label = a.tool + " agent database " + path
+		}
 		*srcs = append(*srcs, adapter.Source{
 			Tool:  a.tool,
 			Class: model.EventLevel,
 			Path:  path,
-			Label: a.tool + " session " + adapter.FileStem(path),
+			Label: label,
 		})
 		return nil
 	})
@@ -351,7 +372,14 @@ type ckptState struct {
 	Provider  string `json:"provider,omitempty"`
 	Model     string `json:"model,omitempty"`
 	Rejected  bool   `json:"rejected,omitempty"`
+	// Version is the set of entries that the reader of this file knew. A Pi file
+	// with an older value is read one more time from the start.
+	Version int `json:"version,omitempty"`
 }
+
+// piStateVersion 1 adds `usage` entries and nested calls. The keys of the other
+// rows did not change, so the second read adds only what was missing.
+const piStateVersion = 1
 
 // Collect reads one session transcript in full.
 func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Observation, error) {
@@ -364,6 +392,9 @@ func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Obser
 // pi rewrites a whole file when it migrates its session version) re-reads from
 // zero, which is harmless because every dedup key is derived from content.
 func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
+	if a.tool == model.ToolOpenClaw && filepath.Base(src.Path) == agentDBName {
+		return a.collectDB(ctx, src, cp)
+	}
 	f, err := os.Open(src.Path) // read-only; no lock, no write, no rotation
 	if err != nil {
 		return adapter.Observation{}, fmt.Errorf("%s: open %s: %w", a.tool, src.Path, err)
@@ -384,15 +415,18 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		start int64
 		state ckptState
 	)
+	want := 0
+	if a.tool == model.ToolPi {
+		want = piStateVersion
+	}
 	if cp != nil {
-		if cp.Size == size && cp.MTimeNS == mtimeNS {
+		var st ckptState
+		known := json.Unmarshal([]byte(cp.State), &st) == nil
+		if cp.Size == size && cp.MTimeNS == mtimeNS && st.Version >= want {
 			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 		}
-		if size > cp.Size && cp.Offset > 0 && cp.Offset <= size && cp.State != "" {
-			var st ckptState
-			if err := json.Unmarshal([]byte(cp.State), &st); err == nil && !st.Rejected {
-				start, state = cp.Offset, st
-			}
+		if size > cp.Size && cp.Offset > 0 && cp.Offset <= size && known && !st.Rejected && st.Version >= want {
+			start, state = cp.Offset, st
 		}
 	}
 	if start > 0 {
@@ -405,6 +439,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 	if !checkpointOK {
 		return obs, err
 	}
+	newState.Version = want
 	stateJSON, marshalErr := json.Marshal(newState)
 	if marshalErr != nil {
 		return obs, err // no checkpoint: the next cycle re-reads and re-derives
@@ -424,6 +459,7 @@ func (a Adapter) readSession(ctx context.Context, r io.Reader, path string, star
 		br          = bufio.NewReaderSize(r, 64*1024)
 		first       = start == 0
 		diagnostics error
+		hold        bool // a bad usage entry keeps the old checkpoint
 	)
 	for {
 		if ctx.Err() != nil {
@@ -445,7 +481,10 @@ func (a Adapter) readSession(ctx context.Context, r io.Reader, path string, star
 					break
 				}
 				var typeErr *json.UnmarshalTypeError
-				if errors.As(decodeErr, &typeErr) && (first || typeErr.Field == "type" || e.Type == "session" || e.Type == "message" || e.Usage != nil) {
+				// A usage entry stands alone, so a bad one does not hide later rows.
+				standalone := !first && e.Type == "usage"
+				hold = hold || standalone
+				if !standalone && errors.As(decodeErr, &typeErr) && (first || typeErr.Field == "type" || e.Type == "session" || e.Type == "message" || e.Usage != nil) {
 					return obs, state, consumed, false, fmt.Errorf("%s: %s at byte %d: %w: incompatible %s", a.tool, path, consumed, adapter.ErrSourceFormat, typeErr.Field)
 				}
 				diagnostics = errors.Join(diagnostics, fmt.Errorf("%s: %s at byte %d: malformed record: %w", a.tool, path, consumed, decodeErr))
@@ -454,10 +493,15 @@ func (a Adapter) readSession(ctx context.Context, r io.Reader, path string, star
 					if !terminated {
 						break
 					}
-					return obs, state, consumed, false, errors.Join(diagnostics, fmt.Errorf("%s: %s at byte %d: %w: missing or incompatible %s", a.tool, path, consumed, adapter.ErrSourceFormat, anchor))
+					fault := fmt.Errorf("%s: %s at byte %d: %w: missing or incompatible %s", a.tool, path, consumed, adapter.ErrSourceFormat, anchor)
+					if first || e.Type != "usage" {
+						return obs, state, consumed, false, errors.Join(diagnostics, fault)
+					}
+					diagnostics, hold = errors.Join(diagnostics, fault), true
+				} else {
+					first = false
+					a.apply(&obs, &state, e, path)
 				}
-				first = false
-				a.apply(&obs, &state, e, path)
 			}
 		}
 		if terminated {
@@ -473,7 +517,7 @@ func (a Adapter) readSession(ctx context.Context, r io.Reader, path string, star
 	if first && consumed > 0 {
 		return obs, state, consumed, false, errors.Join(diagnostics, fmt.Errorf("%s: %s: %w: missing session header", a.tool, path, adapter.ErrSourceFormat))
 	}
-	return obs, state, consumed, true, diagnostics
+	return obs, state, consumed, !hold, diagnostics
 }
 
 // Required facts are checked on the existing allow-listed decode. Content is
@@ -508,8 +552,15 @@ func missingAnchor(e entry, first bool) string {
 	if e.Type == "message" && e.Message != nil && e.Message.Role == "assistant" {
 		u = e.Message.Usage
 	}
-	if e.Type == "compaction" || e.Type == "branch_summary" {
+	if e.Type == "usage" && e.Kind == "" {
+		return "kind"
+	}
+	warm := e.Type == "usage" && e.Kind == cacheWarmKind
+	if e.Type == "compaction" || e.Type == "branch_summary" || warm {
 		u = e.Usage
+	}
+	if warm && u == nil {
+		return "usage"
 	}
 	if u != nil {
 		if e.ID == "" {
@@ -527,6 +578,11 @@ func missingAnchor(e entry, first bool) string {
 
 // apply folds one decoded entry into the observation and the carry-forward state.
 func (a Adapter) apply(obs *adapter.Observation, state *ckptState, e entry, path string) {
+	if e.SupersedesEntryID != "" {
+		// OpenClaw copied this entry when it rewrote the branch. The original
+		// entry already carries the usage and the calls.
+		return
+	}
 	switch e.Type {
 	case "session":
 		state.SessionID = e.ID
@@ -543,8 +599,12 @@ func (a Adapter) apply(obs *adapter.Observation, state *ckptState, e entry, path
 		}
 		return
 	case "message":
+		if e.Message != nil {
+			obs.Activity = append(obs.Activity, a.nestedActivity(e, *state, path)...)
+		}
 		if e.Message == nil || e.Message.Role != "assistant" || e.Message.Usage == nil {
-			// user, toolResult and usage-less assistant records carry no tokens.
+			// user and usage-less assistant records carry no tokens. The usage of a
+			// toolResult can also be in the session file of a sub-agent.
 			return
 		}
 		mdl, provider := e.Message.Model, e.Message.Provider
@@ -559,8 +619,16 @@ func (a Adapter) apply(obs *adapter.Observation, state *ckptState, e entry, path
 		if !ok {
 			return
 		}
-		obs.Events = append(obs.Events, ev)
-		obs.Activity = append(obs.Activity, a.calls(e, ev, mdl, *state, path)...)
+		calls := a.calls(e, ev, mdl, *state, path)
+		if e.Message.Usage.unavailable() {
+			// The calls are real, but no usage row exists for them.
+			for i := range calls {
+				calls[i].UsageDedupKey = ""
+			}
+		} else {
+			obs.Events = append(obs.Events, ev)
+		}
+		obs.Activity = append(obs.Activity, calls...)
 		return
 	case "compaction", "branch_summary":
 		// Real spend: the LLM call that wrote the summary. It names no model, so
@@ -569,6 +637,27 @@ func (a Adapter) apply(obs *adapter.Observation, state *ckptState, e entry, path
 			return
 		}
 		if ev, ok := a.event(e, *e.Usage, state.Model, state.Provider, "", "", "", "", *state, path); ok {
+			obs.Events = append(obs.Events, ev)
+		}
+		return
+	case "usage":
+		// Pi 0.86.0 and later. Pi itself writes only the prompt cache refresh, and
+		// no other record has that request. Every other kind comes from an
+		// extension (1.8.0 and later). Its documented use is a sub-agent with its
+		// own session, and that session file already carries the same usage.
+		if e.Kind != cacheWarmKind {
+			return
+		}
+		if ev, ok := a.event(e, *e.Usage, e.Model, e.Provider, "", "", "", "", *state, path); ok {
+			obs.Events = append(obs.Events, ev)
+		}
+		return
+	case "custom":
+		at := e.attempt()
+		if at == nil || at.Usage.unavailable() {
+			return
+		}
+		if ev, ok := a.event(e, *at.Usage, at.Model, at.Provider, "", "", "", "", *state, path); ok {
 			obs.Events = append(obs.Events, ev)
 		}
 		return
@@ -659,7 +748,8 @@ func (a Adapter) event(e entry, u usage, mdl, provider, api, responseModel, resp
 	// Stamped only when positive: a stamped zero would assert the request was
 	// free, and an append-only ledger cannot take that back. Zero here means
 	// "pi has no price for this model" far more often than it means free.
-	if micro := microUSD(u.Cost.Total); micro > 0 {
+	// A partial figure misses some of the tokens, so it is not the cost either.
+	if micro := microUSD(u.Cost.Total); micro > 0 && u.Cost.Status != "partial" {
 		ev.SetCost(micro, a.tool+"-reported")
 	}
 	ev.Raw = auditJSON(auditPayload{
@@ -745,6 +835,30 @@ func (a Adapter) calls(e entry, ev model.UsageEvent, mdl string, state ckptState
 			CallsInTurn:   len(blocks),
 			SourcePath:    path,
 			DedupKey:      a.tool + "|call|" + key,
+		})
+	}
+	return out
+}
+
+// nestedActivity records the calls that a tool made itself, for example a
+// codemode script. They are no part of the provider response, so they stay
+// unattributed and do not change the divisor of the turn.
+func (a Adapter) nestedActivity(e entry, state ckptState, path string) []model.ActivityEvent {
+	var out []model.ActivityEvent
+	for _, c := range e.Message.nested() {
+		if c.ID == "" || c.Name == "" {
+			continue
+		}
+		out = append(out, model.ActivityEvent{
+			Tool:        a.tool,
+			Kind:        model.ActivityTool,
+			Name:        c.Name,
+			SessionID:   state.SessionID,
+			Project:     state.Project,
+			EventTime:   parseTime(e.Timestamp),
+			CallsInTurn: 1,
+			SourcePath:  path,
+			DedupKey:    a.tool + "|call|" + c.ID,
 		})
 	}
 	return out
