@@ -56,6 +56,9 @@ var (
 	maxDecoded = int64(4 << 30)
 )
 
+// metaFile names the compressed file of a source whose path is the plain file.
+const metaFile = "file"
+
 // maxWindow limits the memory that a zstd frame can ask for before its data is
 // checked. It is the default limit of the zstd library.
 const maxWindow = 128 << 20
@@ -147,7 +150,10 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 
 // scanRoot recursively collects session files under root, tagging each Source
 // with the root for relative-session computation. A compressed file is skipped
-// while its plain sibling exists.
+// while its plain sibling exists. Its source has the path of the plain file: the
+// path is the key of the checkpoint, and Codex compresses each old rollout. The
+// checkpoint tells which requests are known when Codex also gave them a new time
+// (see isMigrated).
 func (a Adapter) scanRoot(ctx context.Context, root string, seen map[string]struct{}, srcs *[]adapter.Source) {
 	if !adapter.IsDir(root) {
 		return
@@ -168,13 +174,16 @@ func (a Adapter) scanRoot(ctx context.Context, root string, seen map[string]stru
 		if d.IsDir() || !strings.HasSuffix(plain, extRollout) {
 			return nil
 		}
-		if compressed {
-			if _, err := os.Stat(path[:len(path)-len(extCompressed)]); err == nil {
-				return nil
-			}
-		}
 		if !adapter.WalkEntryIsFile(d, path) {
 			return nil
+		}
+		meta := map[string]string{"root": root}
+		if compressed {
+			meta[metaFile] = path
+			path = path[:len(path)-len(extCompressed)]
+			if _, err := os.Stat(path); err == nil {
+				return nil
+			}
 		}
 		if _, dup := seen[path]; dup {
 			return nil
@@ -185,7 +194,7 @@ func (a Adapter) scanRoot(ctx context.Context, root string, seen map[string]stru
 			Class: model.EventLevel,
 			Path:  path,
 			Label: "codex session " + filepath.Base(path),
-			Meta:  map[string]string{"root": root},
+			Meta:  meta,
 		})
 		return nil
 	})
@@ -253,9 +262,13 @@ func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Obser
 // zero (re-derived dedup keys collapse in the store). A nil cp is a full read.
 // A changed compressed file is always read from zero.
 func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
-	f, err := os.Open(src.Path) // read-only
+	path := src.Path
+	if file := src.Meta[metaFile]; file != "" {
+		path = file
+	}
+	f, err := os.Open(path) // read-only
 	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("codex: open %s: %w", src.Path, err)
+		return adapter.Observation{}, fmt.Errorf("codex: open %s: %w", path, err)
 	}
 	defer f.Close()
 
@@ -263,10 +276,10 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 	if err != nil {
 		return adapter.Observation{}, fmt.Errorf("codex: stat %s: %w", src.Path, err)
 	}
-	return a.collectReader(ctx, src, cp, f, fi)
+	return a.collectReader(ctx, src, cp, f, fi, isCompressed(path))
 }
 
-func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint, f io.ReadSeeker, fi os.FileInfo) (adapter.Observation, error) {
+func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint, f io.ReadSeeker, fi os.FileInfo, compressed bool) (adapter.Observation, error) {
 	size := fi.Size()
 	mtimeNS := fi.ModTime().UnixNano()
 
@@ -290,7 +303,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		// unknown history: restart from zero with a fresh baseline.
 		// A version 1 file is read once more: the keys of its known rows are the
 		// same, and the read adds the usage that version 1 did not find.
-		if old.Version != 1 && size > cp.Size && cp.Offset >= 0 && cp.Offset <= size && !isCompressed(src.Path) && endsLine(f, cp.Offset) {
+		if old.Version != 1 && size > cp.Size && cp.Offset >= 0 && cp.Offset <= size && !compressed && endsLine(f, cp.Offset) {
 			start, state = cp.Offset, old
 		} else {
 			counted = old.Total
@@ -312,7 +325,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 
 	var input io.Reader = f
 	limit := &io.LimitedReader{N: 1}
-	if isCompressed(src.Path) {
+	if compressed {
 		dec, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxWindow))
 		if err != nil {
 			return adapter.Observation{}, fmt.Errorf("codex: open %s: %w", src.Path, err)

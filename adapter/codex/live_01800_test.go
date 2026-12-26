@@ -147,7 +147,7 @@ func TestLive01800Replay(t *testing.T) {
 	if err != nil || len(packed.Activity) != 2 || packed.Checkpoint == nil {
 		t.Fatalf("compressed = %+v, %v", packed, err)
 	}
-	check(packed.Events, path+".zst")
+	check(packed.Events, path)
 	apply(packed, 0, 0)
 	idle, err = a.CollectIncremental(ctx, src, packed.Checkpoint)
 	if err != nil || len(idle.Events) != 0 {

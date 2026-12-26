@@ -64,7 +64,7 @@ func TestReadAbortWithholdsCheckpointAndReplays(t *testing.T) {
 					cancel()
 					expected, wantEvents = context.Canceled, 0
 				}
-				partial, err := a.collectReader(ctx, src, nil, reader, fi)
+				partial, err := a.collectReader(ctx, src, nil, reader, fi, false)
 				if !errors.Is(err, expected) || partial.Checkpoint != nil || len(partial.Events) != wantEvents {
 					t.Fatalf("aborted observation = %+v, %v; want %d events, held checkpoint, %v", partial, err, wantEvents, expected)
 				}

@@ -134,6 +134,64 @@ func TestMigratedRolloutDoesNotCountAgain(t *testing.T) {
 	}
 }
 
+// Codex compresses a rollout that is seven days old. The compressed file continues
+// the checkpoint of the plain file, so the ledger still knows the requests that
+// the migration gave a new time.
+func TestMigratedAndCompressedRolloutDoesNotCountAgain(t *testing.T) {
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	home := t.TempDir()
+	path := filepath.Join(home, "sessions", "rollout-a.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var cp *model.SourceCheckpoint
+	poll := func(want string) {
+		t.Helper()
+		sources, err := Adapter{}.Discover(t.Context(), adapter.DiscoverConfig{Overrides: map[string]string{model.ToolCodex: home}})
+		if err != nil || len(sources) != 1 {
+			t.Fatalf("sources = %+v, %v", sources, err)
+		}
+		if cp != nil && cp.SourcePath != sources[0].Path {
+			t.Fatalf("source path = %s, checkpoint of %s", sources[0].Path, cp.SourcePath)
+		}
+		obs, err := Adapter{}.CollectIncremental(t.Context(), sources[0], cp)
+		if err != nil || fmt.Sprint(totals(obs.Events)) != want {
+			t.Fatalf("totals = %v, %v, want %s", totals(obs.Events), err, want)
+		}
+		if obs.Checkpoint != nil {
+			cp = obs.Checkpoint
+		}
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta := `{"timestamp":"2026-09-01T00:00:00Z","type":"session_meta","payload":{"id":"a","source":{"subagent":{}}}}` + "\n"
+	write(path, meta+tokenCount(1, 100, 0, 0, 10, 110)+"\n"+tokenCount(2, 200, 0, 0, 10, 320)+"\n")
+	poll("[110 210]")
+
+	migrated := meta + tokenCount(0, 200, 0, 0, 10, 320) + "\n"
+	write(path+".zst", string(enc.EncodeAll([]byte(migrated), nil)))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	poll("[]")
+	poll("[]")
+
+	// Codex unpacks the file when the agent goes on.
+	write(path, migrated+tokenCount(9, 300, 0, 0, 10, 630)+"\n")
+	if err := os.Remove(path + ".zst"); err != nil {
+		t.Fatal(err)
+	}
+	poll("[310]")
+}
+
 func TestDamagedRolloutHasLimits(t *testing.T) {
 	defer func(r int, d int64) { maxRecord, maxDecoded = r, d }(maxRecord, maxDecoded)
 	maxRecord = 1 << 20
