@@ -108,11 +108,12 @@ func strOf(raw json.RawMessage) string {
 // readRaw extracts the token aliases from a usage object.
 func readRaw(o map[string]json.RawMessage) rawTokens {
 	return rawTokens{
-		input:     numAlias(o, "input_tokens", "prompt_tokens", "input"),
-		cached:    numAlias(o, "cached_input_tokens", "cache_read_input_tokens", "cached_tokens"),
-		output:    numAlias(o, "output_tokens", "completion_tokens", "output"),
-		reasoning: numAlias(o, "reasoning_output_tokens", "reasoning_tokens"),
-		total:     numAlias(o, "total_tokens"),
+		input:      numAlias(o, "input_tokens", "prompt_tokens", "input"),
+		cached:     numAlias(o, "cached_input_tokens", "cache_read_input_tokens", "cached_tokens"),
+		cacheWrite: numAlias(o, "cache_write_input_tokens"),
+		output:     numAlias(o, "output_tokens", "completion_tokens", "output"),
+		reasoning:  numAlias(o, "reasoning_output_tokens", "reasoning_tokens"),
+		total:      numAlias(o, "total_tokens"),
 	}
 }
 

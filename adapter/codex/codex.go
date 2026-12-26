@@ -7,7 +7,13 @@
 //
 // Token accounting follows OpenAI semantics: cached tokens are a SUBSET of
 // input tokens, so we map Input = input-cached and CacheRead = cached so the
-// components sum to the provider total without double counting.
+// components sum to the provider total without double counting. Cache writes are
+// a subset of input too and map to CacheCreation.
+//
+// Three records are not new usage: a token_count with an unchanged cumulative
+// total, one that carries only total_tokens (the context estimate after a
+// compaction), and the parent history that a forked sub-agent rollout repeats.
+// A compaction request has no token_count; its usage is on the compacted record.
 package codex
 
 import (
@@ -27,12 +33,16 @@ import (
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
 	"github.com/RandomCodeSpace/aiusage-core/model"
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
 	defaultModel = "gpt-5"
 	dirSessions  = "sessions"
 	dirArchived  = "archived_sessions"
+	extRollout   = ".jsonl"
+	// Codex compresses a rollout that it did not change for seven days.
+	extCompressed = ".zst"
 )
 
 // HomeEnv names the environment variable that moves the Codex home, and with it
@@ -92,7 +102,7 @@ func (a Adapter) homes(cfg adapter.DiscoverConfig) []string {
 	return []string{cfg.Root(model.ToolCodex, def)}
 }
 
-// Discover locates *.jsonl session files. For each home it scans <home>/sessions
+// Discover locates *.jsonl and *.jsonl.zst session files. For each home it scans <home>/sessions
 // (or <home> itself if no sessions dir) plus <home>/archived_sessions if
 // present. The Source.Meta["root"] records the sessions root so Collect can
 // compute the session id as a path relative to it.
@@ -120,8 +130,9 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 	return srcs, nil
 }
 
-// scanRoot recursively collects *.jsonl files under root, tagging each Source
-// with the root for relative-session computation.
+// scanRoot recursively collects session files under root, tagging each Source
+// with the root for relative-session computation. A compressed file is skipped
+// while its plain sibling exists.
 func (a Adapter) scanRoot(ctx context.Context, root string, seen map[string]struct{}, srcs *[]adapter.Source) {
 	if !adapter.IsDir(root) {
 		return
@@ -137,8 +148,15 @@ func (a Adapter) scanRoot(ctx context.Context, root string, seen map[string]stru
 			}
 			return nil
 		}
-		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+		name := strings.ToLower(d.Name())
+		plain, compressed := strings.CutSuffix(name, extCompressed)
+		if d.IsDir() || !strings.HasSuffix(plain, extRollout) {
 			return nil
+		}
+		if compressed {
+			if _, err := os.Stat(path[:len(path)-len(extCompressed)]); err == nil {
+				return nil
+			}
 		}
 		if !adapter.WalkEntryIsFile(d, path) {
 			return nil
@@ -162,6 +180,8 @@ func (a Adapter) scanRoot(ctx context.Context, root string, seen map[string]stru
 // only token_count payloads and turn_context lines matter to this adapter.
 // Unquoted so whitespace-padded type strings (" token_count ") still match.
 var (
+	// Marks the first own turn of a forked sub-agent.
+	markerAgentStart = []byte(`inter_agent_communication_metadata`)
 	// Also catches last/total_token_usage when a discriminator was renamed.
 	markerToken       = []byte(`token_`)
 	markerTurnContext = []byte(`turn_context`)
@@ -197,6 +217,10 @@ type ckptState struct {
 	Output    int64  `json:"output,omitempty"`
 	Reasoning int64  `json:"reasoning,omitempty"`
 	Total     int64  `json:"total,omitempty"`
+	// LastUsage is the usage of the last counted token_count record.
+	LastUsage []int64 `json:"last,omitempty"`
+	// Inherited is true while a forked sub-agent rollout repeats its parent.
+	Inherited bool `json:"inherited,omitempty"`
 }
 
 // Collect reads one JSONL session file in full and returns its usage events.
@@ -208,6 +232,7 @@ func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Obser
 // skips the file entirely; growth tail-reads from the stored offset with the
 // persisted cumulative baseline; any shrink or same-size rewrite re-reads from
 // zero (re-derived dedup keys collapse in the store). A nil cp is a full read.
+// A changed compressed file is always read from zero.
 func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
 	f, err := os.Open(src.Path) // read-only
 	if err != nil {
@@ -237,7 +262,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		}
 		// Tail-read only on pure growth. A shrink or same-size change means
 		// unknown history: restart from zero with a fresh baseline.
-		if size > cp.Size && cp.Offset >= 0 && cp.Offset <= size {
+		if size > cp.Size && cp.Offset >= 0 && cp.Offset <= size && !strings.HasSuffix(src.Path, extCompressed) {
 			start = cp.Offset
 			if cp.State != "" {
 				if err := json.Unmarshal([]byte(cp.State), &state); err != nil {
@@ -260,6 +285,16 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		}
 	}
 
+	var input io.Reader = f
+	if strings.HasSuffix(strings.ToLower(src.Path), extCompressed) {
+		dec, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return adapter.Observation{}, fmt.Errorf("codex: open %s: %w", src.Path, err)
+		}
+		defer dec.Close()
+		input = dec
+	}
+
 	mtime := fi.ModTime().UTC()
 	session := a.sessionID(src)
 
@@ -273,7 +308,12 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		}
 		havePrev = state.HavePrev
 		consumed = start
-		r        = bufio.NewReaderSize(f, 64*1024)
+		r        = bufio.NewReaderSize(input, 64*1024)
+		last     = rawFrom(state.LastUsage)
+		// held waits for the end of the inherited history. It is dropped there,
+		// and counted if the file has no such end.
+		inherited = state.Inherited
+		held      []model.UsageEvent
 	)
 
 	var diagnostics error
@@ -287,6 +327,14 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		terminated := rerr == nil
 		if rerr != nil && rerr != io.EOF {
 			return adapter.Observation{Events: events, Activity: activity}, fmt.Errorf("codex: read %s: %w", src.Path, rerr)
+		}
+		if consumed == 0 && isForkedSubagent(raw) {
+			inherited = true
+		}
+		if inherited && bytes.Contains(raw, markerAgentStart) {
+			if typ, err := recordType(raw); err == nil && typ == "inter_agent_communication_metadata" {
+				inherited, held = false, nil
+			}
 		}
 		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
 			// A writer may stop anywhere in the first or final record, including
@@ -326,9 +374,13 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 						formatDrift = true
 						diagnostics = errors.Join(diagnostics, fmt.Errorf("codex: %s offset %d: %w", src.Path, consumed, err))
 					} else if lineIsInteresting(raw) {
-						if ev, ok := parseUsageLine(line, usage, mtime, session, src.Path, &curModel, &prevTotal, &havePrev); ok {
+						if ev, ok := parseUsageLine(line, usage, mtime, session, src.Path, &curModel, &prevTotal, &last, &havePrev); ok {
 							if consumed >= replayBefore {
-								events = append(events, ev)
+								if inherited {
+									held = append(held, ev)
+								} else {
+									events = append(events, ev)
+								}
 							}
 						} else if a, ok := parseCallLine(line, mtime, session, src.Path, curModel); ok {
 							if consumed >= replayBefore {
@@ -349,6 +401,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		break
 	}
 
+	events = append(events, held...)
 	if err := ctx.Err(); err != nil {
 		return adapter.Observation{Events: events, Activity: activity}, err
 	}
@@ -364,6 +417,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		Model:   curModel, HavePrev: havePrev,
 		Input: prevTotal.input, Cached: prevTotal.cached, Output: prevTotal.output,
 		Reasoning: prevTotal.reasoning, Total: prevTotal.total,
+		LastUsage: last.slice(), Inherited: inherited,
 	})
 	if err != nil {
 		return adapter.Observation{Events: events, Activity: activity}, nil // no checkpoint; next cycle re-reads
@@ -376,6 +430,23 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 			Size: size, MTimeNS: mtimeNS, Offset: consumed, State: string(newState),
 		},
 	}, diagnostics
+}
+
+// isForkedSubagent reports whether a first line starts a sub-agent rollout that
+// was forked from another thread. Codex writes the parent records into it again,
+// with new timestamps, before the first agent message.
+func isForkedSubagent(raw []byte) bool {
+	var meta struct {
+		Type    string `json:"type"`
+		Payload struct {
+			ForkedFrom string          `json:"forked_from_id"`
+			Source     json.RawMessage `json:"source"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(raw, &meta) != nil || meta.Type != "session_meta" || meta.Payload.ForkedFrom == "" {
+		return false
+	}
+	return objOf(meta.Payload.Source)["subagent"] != nil
 }
 
 // usageObjects keeps the objects decoded for validation available to accounting.
@@ -454,7 +525,7 @@ func validateUsageShape(line map[string]json.RawMessage) (usageObjects, error) {
 // carry-forward and cumulative baseline in place. Returns a usage event when
 // the line is a non-zero token_count record.
 func parseUsageLine(line map[string]json.RawMessage, usage usageObjects, mtime time.Time, session, path string,
-	curModel *string, prevTotal *rawTokens, havePrev *bool) (model.UsageEvent, bool) {
+	curModel *string, prevTotal, lastUsage *rawTokens, havePrev *bool) (model.UsageEvent, bool) {
 
 	typ := typeOf(line["type"])
 
@@ -464,6 +535,9 @@ func parseUsageLine(line map[string]json.RawMessage, usage usageObjects, mtime t
 			*curModel = m
 		}
 		return model.UsageEvent{}, false
+	}
+	if typ == "compacted" {
+		return parseCompaction(line, mtime, session, path, *curModel, *lastUsage)
 	}
 	if typ != "event_msg" {
 		return model.UsageEvent{}, false
@@ -491,6 +565,11 @@ func parseUsageLine(line map[string]json.RawMessage, usage usageObjects, mtime t
 		tok    rawTokens
 		usable bool
 	)
+	// Codex repeats a token_count, for example with new rate limits. The
+	// cumulative total does not change then, so there is no new request.
+	if cum := usage.total; cum != nil && *havePrev && readRaw(cum).sameCounts(*prevTotal) {
+		return model.UsageEvent{}, false
+	}
 	if last := usage.last; last != nil {
 		tok = readRaw(last)
 		usable = true
@@ -514,7 +593,38 @@ func parseUsageLine(line map[string]json.RawMessage, usage usageObjects, mtime t
 		return model.UsageEvent{}, false
 	}
 
-	return buildEvent(tok, mdl, session, path, ts(line, mtime))
+	ev, ok := buildEvent(tok, mdl, session, path, ts(line, mtime))
+	if ok {
+		*lastUsage = tok
+	}
+	return ev, ok
+}
+
+// parseCompaction returns the usage of the request that made a compaction. No
+// token_count record holds it, and the cumulative total does not include it.
+// The record repeats the latest request of the session, so a repeat of the last
+// counted token_count is skipped.
+func parseCompaction(line map[string]json.RawMessage, mtime time.Time, session, path, curModel string, last rawTokens) (model.UsageEvent, bool) {
+	record := objOf(objOf(line["payload"])["latest_token_usage_record"])
+	usage := objOf(record["usage"])
+	id := strOf(record["response_id"])
+	if usage == nil || id == "" {
+		return model.UsageEvent{}, false
+	}
+	tok := readRaw(usage)
+	if tok.sameCounts(last) {
+		return model.UsageEvent{}, false
+	}
+	mdl := strOf(record["model"])
+	if mdl == "" {
+		mdl = curModel
+	}
+	if mdl == "" {
+		mdl = defaultModel
+	}
+	ev, ok := buildEvent(tok, mdl, session, path, ts(line, mtime))
+	ev.DedupKey = model.ToolCodex + "|response|" + id
+	return ev, ok
 }
 
 // parseCallLine turns one `response_item` tool-call record into an activity
@@ -603,27 +713,50 @@ func (a Adapter) sessionID(src adapter.Source) string {
 	} else {
 		rel = filepath.Base(src.Path)
 	}
+	rel = strings.TrimSuffix(rel, extCompressed)
 	rel = strings.TrimSuffix(rel, filepath.Ext(rel))
 	return filepath.ToSlash(rel)
 }
 
 // rawTokens holds the provider-reported token components before mapping.
 type rawTokens struct {
-	input     int64
-	cached    int64
-	output    int64
-	reasoning int64
-	total     int64
+	input      int64
+	cached     int64
+	cacheWrite int64
+	output     int64
+	reasoning  int64
+	total      int64
+}
+
+// sameCounts compares the counters that every checkpoint version stored.
+func (r rawTokens) sameCounts(o rawTokens) bool {
+	r.cacheWrite, o.cacheWrite = 0, 0
+	return r == o
+}
+
+func (r rawTokens) slice() []int64 {
+	if r == (rawTokens{}) {
+		return nil
+	}
+	return []int64{r.input, r.cached, r.output, r.reasoning, r.total}
+}
+
+func rawFrom(v []int64) rawTokens {
+	if len(v) != 5 {
+		return rawTokens{}
+	}
+	return rawTokens{input: v[0], cached: v[1], output: v[2], reasoning: v[3], total: v[4]}
 }
 
 // satSub returns a per-field saturating subtraction (cur - prev, floored at 0).
 func (r rawTokens) satSub(prev rawTokens) rawTokens {
 	return rawTokens{
-		input:     satSub(r.input, prev.input),
-		cached:    satSub(r.cached, prev.cached),
-		output:    satSub(r.output, prev.output),
-		reasoning: satSub(r.reasoning, prev.reasoning),
-		total:     satSub(r.total, prev.total),
+		input:      satSub(r.input, prev.input),
+		cached:     satSub(r.cached, prev.cached),
+		cacheWrite: satSub(r.cacheWrite, prev.cacheWrite),
+		output:     satSub(r.output, prev.output),
+		reasoning:  satSub(r.reasoning, prev.reasoning),
+		total:      satSub(r.total, prev.total),
 	}
 }
 
@@ -638,23 +771,26 @@ func satSub(a, b int64) int64 {
 // the schema CHECK and poison the insert batch it rides in.
 func (r rawTokens) clamped() rawTokens {
 	return rawTokens{
-		input:     adapter.NonNeg(r.input),
-		cached:    adapter.NonNeg(r.cached),
-		output:    adapter.NonNeg(r.output),
-		reasoning: adapter.NonNeg(r.reasoning),
-		total:     adapter.NonNeg(r.total),
+		input:      adapter.NonNeg(r.input),
+		cached:     adapter.NonNeg(r.cached),
+		cacheWrite: adapter.NonNeg(r.cacheWrite),
+		output:     adapter.NonNeg(r.output),
+		reasoning:  adapter.NonNeg(r.reasoning),
+		total:      adapter.NonNeg(r.total),
 	}
 }
 
-// buildEvent maps raw tokens (cached ⊆ input) onto a UsageEvent. Negative
-// components are clamped to zero first. Returns ok=false for all-zero records.
+// buildEvent maps raw tokens (cached and cache write ⊆ input) onto a UsageEvent.
+// Negative components are clamped to zero first. Returns ok=false for a record
+// without any token component.
 func buildEvent(t rawTokens, mdl, session, path string, when time.Time) (model.UsageEvent, bool) {
 	t = t.clamped()
 	cached := t.cached
 	if cached > t.input {
 		cached = t.input // clamp: cached must be a subset of input
 	}
-	input := t.input - cached
+	cacheWrite := min(t.cacheWrite, t.input-cached)
+	input := t.input - cached - cacheWrite
 	output := t.output
 	reasoning := t.reasoning
 
@@ -663,7 +799,9 @@ func buildEvent(t rawTokens, mdl, session, path string, when time.Time) (model.U
 		total = t.input + t.output
 	}
 
-	if input == 0 && cached == 0 && output == 0 && reasoning == 0 && total == 0 {
+	// total_tokens alone is the context estimate after a compaction, not a
+	// request.
+	if t.input == 0 && cached == 0 && output == 0 && reasoning == 0 {
 		return model.UsageEvent{}, false
 	}
 
@@ -676,7 +814,7 @@ func buildEvent(t rawTokens, mdl, session, path string, when time.Time) (model.U
 		EventTime:           when,
 		InputTokens:         input,
 		OutputTokens:        output,
-		CacheCreationTokens: 0,
+		CacheCreationTokens: cacheWrite,
 		CacheReadTokens:     cached,
 		ReasoningTokens:     reasoning,
 		TotalTokens:         total,

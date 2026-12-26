@@ -61,27 +61,27 @@
     {
       "tool": "codex",
       "harness": "OpenAI Codex CLI",
-      "version": "0.153.4",
-      "captured_at": "2026-09-12T15:36:00Z",
+      "version": "0.180.0",
+      "captured_at": "2026-12-26T19:10:01Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Read a bounded snapshot of an existing local transcript; record its embedded writer version and UTC extraction time. Do not invoke a provider or modify the source.",
-        "Select two observed usage identities and their tool records; retain exact accounting counters, timestamps and the model.",
-        "Remove content and operational metadata while retaining original stable IDs, counters, timestamps and model/provider identifiers; replace project and skill names only.",
-        "Replay the frozen prefix, repeat it, append the next captured usage, and verify exact normalized facts and zero duplicate insertions in a temporary ledger. Re-read the fixture to verify unchanged bytes.",
-        "Verify required-anchor removal/rename/type/null cases and unknown-field additions against the frozen capture; preserve incomplete EOF and legacy supported records."
+        "Read a bounded prefix of an existing local transcript that the writer version made; work on a copy. Record the embedded writer version and the UTC extraction time. Do not start the program, invoke a provider or modify the source.",
+        "Select token_count records with their token_usage_record and tool call records: two normal requests, a compaction, the context estimate after it, and a repeated token_count.",
+        "Build the fixture from an allowlist of fields.",
+        "Replay the frozen prefix, repeat it, append the next captured usage, and verify exact normalized facts and zero duplicate insertions in a temporary ledger. Re-read the fixture to verify unchanged bytes. Then replace the rollout with its zstd form and verify the same facts.",
+        "Compare the adapter total for all local 0.180.0 rollouts with the sum of the writer token_usage_record entries."
       ],
-      "sanitization": "Content and project/skill names redacted; original record, parent, session, request, message, turn and call IDs retained wherever present. Counter values, timestamps and model/provider identifiers are unchanged. Rows were selected uniquely from the original capture reconstructed by exact SHA-256 newline-prefix match; no fresh-source substitution. Source snapshot SHA256 579c3d332128bfcff6d3dda1f0e88a1c4e9a7955888302511e58f4ba22016e4c; fixture SHA256 a0e1bca31d81c7c3f5a128a7c9de6657a87b35c967fc53dc4ed070abdbcea041.",
+      "sanitization": "Built from an allowlist of fields. The compaction message and the working folder are replaced; content, instructions, account and creator IDs and rate limits are left out. Original session, turn, response and call IDs, counter values, timestamps and model names are unchanged. Source prefix SHA256 b389ad26593ff8e68f69fcac83275156b94fe57bdb00ee8a7bfb07cbf93cd8b1 (1806 lines); fixture SHA256 597956f81ff6e5c1e13f4daf148970c7519d29fc40b6343eec7b50bc907617f6.",
       "surfaces": [
         {
           "name": "session rollout JSONL",
           "origin": "live",
-          "fixture": "adapter/codex/testdata/live-0.153.4.jsonl",
+          "fixture": "adapter/codex/testdata/live-0.180.0.jsonl",
           "package": "./adapter/codex",
-          "oracle": "TestLive1534Replay",
-          "discriminator": "event_msg token_count payload",
+          "oracle": "TestLive01800Replay",
+          "discriminator": "event_msg token_count payload and compacted latest_token_usage_record",
           "required_anchors": [
             "type",
             "payload.type",
