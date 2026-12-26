@@ -46,6 +46,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -651,10 +652,7 @@ func joinActivity(src adapter.Source, events []model.UsageEvent, parts []toolPar
 // come from the JSON itself. Messages that a fork copied are not usage (see
 // forkCopy); the session files next to the message tree give the session times.
 func collectJSON(ctx context.Context, src adapter.Source) (adapter.Observation, error) {
-	created, damaged, diagnostics := jsonSessionTimes(ctx, filepath.Join(filepath.Dir(src.Path), "session"))
-	if ctx.Err() != nil {
-		return adapter.Observation{}, ctx.Err()
-	}
+	var diagnostics error
 	var events []model.UsageEvent
 	walkErr := filepath.WalkDir(src.Path, func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -677,16 +675,23 @@ func collectJSON(ctx context.Context, src adapter.Source) (adapter.Observation, 
 		if errors.Is(parseErr, errInvalidTimestamp) {
 			diagnostics = errors.Join(diagnostics, fmt.Errorf("opencode message %s: %w", path, parseErr))
 		}
-		if !ok || ev.EventTime.UnixMilli() < created[ev.SessionID] {
-			return nil
+		if ok {
+			events = append(events, ev)
 		}
-		if created[ev.SessionID] == 0 && (damaged[ev.SessionID] || damaged[""]) {
-			return nil // it can be a copy; a later pass reads it again
-		}
-		events = append(events, ev)
 		return nil
 	})
-	return adapter.Observation{Events: events}, errors.Join(diagnostics, walkErr)
+	// OpenCode writes the session of a fork before its messages. A session that is
+	// read after the messages is thus known for each of them.
+	created, damaged, sessionErr := jsonSessionTimes(ctx, filepath.Join(filepath.Dir(src.Path), "session"))
+	if ctx.Err() != nil {
+		return adapter.Observation{}, ctx.Err()
+	}
+	events = slices.DeleteFunc(events, func(ev model.UsageEvent) bool {
+		// Without its session, a message can be a copy; a later pass reads it again.
+		unknown := created[ev.SessionID] == 0 && (damaged[ev.SessionID] || damaged[""])
+		return unknown || ev.EventTime.UnixMilli() < created[ev.SessionID]
+	})
+	return adapter.Observation{Events: events}, errors.Join(sessionErr, diagnostics, walkErr)
 }
 
 // jsonSessionTimes reads the creation time of each session from

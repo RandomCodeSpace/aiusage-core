@@ -375,3 +375,53 @@ func denyAccess(t *testing.T, path string) error {
 	}
 	return nil
 }
+
+// publishContext runs publish at one of the checks that a walk makes for each file.
+type publishContext struct {
+	context.Context
+	checks  int
+	publish func()
+}
+
+func (c *publishContext) Err() error {
+	if c.checks--; c.checks == 0 {
+		c.publish()
+	}
+	return c.Context.Err()
+}
+
+// OpenCode writes the session of a fork and then the copied messages. A fork that
+// appears during a pass gives no copy, at whichever file the pass is.
+func TestJSONForkDuringAPassGivesNoCopy(t *testing.T) {
+	const usage = 33912
+	fixture := os.DirFS("testdata/live-json-1.1.65-fork")
+	const fork = "ses_d4c23b2b4ffeOYh8w3UPZBak5v"
+	for check := 1; check <= 30; check++ {
+		root, hidden := t.TempDir(), t.TempDir()
+		if err := os.CopyFS(root, fixture); err != nil {
+			t.Fatal(err)
+		}
+		parts := []string{filepath.Join("session", "global", fork+".json"), filepath.Join("message", fork)}
+		for i, part := range parts {
+			if err := os.Rename(filepath.Join(root, part), filepath.Join(hidden, string(rune('a'+i)))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctx := &publishContext{Context: t.Context(), checks: check, publish: func() {
+			for i, part := range parts {
+				if err := os.Rename(filepath.Join(hidden, string(rune('a'+i))), filepath.Join(root, part)); err != nil {
+					t.Error(err)
+				}
+			}
+		}}
+		src := adapter.Source{Tool: model.ToolOpenCode, Path: filepath.Join(root, "message"), Meta: map[string]string{"kind": kindJSON}}
+		obs, err := (Adapter{}).CollectIncremental(ctx, src, nil)
+		var total int64
+		for _, e := range obs.Events {
+			total += e.TotalTokens
+		}
+		if err != nil || total > usage {
+			t.Fatalf("fork at check %d: %d tokens, %v; want at most %d", check, total, err, usage)
+		}
+	}
+}
