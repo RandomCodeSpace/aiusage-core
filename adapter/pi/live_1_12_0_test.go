@@ -2,7 +2,9 @@ package pi
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -175,6 +177,7 @@ func TestLive1120CacheWarmForkAndCompaction(t *testing.T) {
 func TestUsageEntryNeedsItsCounters(t *testing.T) {
 	header := `{"type":"session","id":"S","timestamp":"2026-12-26T00:00:00.000Z","cwd":"/p"}`
 	for _, entry := range []string{
+		`{"type":"usage","id":"u1","timestamp":"2026-12-26T00:00:01.000Z","provider":"p","model":"m","usage":{"input":1,"output":1}}`,
 		`{"type":"usage","id":"u1","timestamp":"2026-12-26T00:00:01.000Z","kind":"cache_warm","provider":"p","model":"m"}`,
 		`{"type":"usage","id":"u1","timestamp":"2026-12-26T00:00:01.000Z","kind":"cache_warm","provider":"p","model":"m","usage":{"in":1,"output":1}}`,
 	} {
@@ -184,5 +187,64 @@ func TestUsageEntryNeedsItsCounters(t *testing.T) {
 		if err == nil || obs.Checkpoint != nil {
 			t.Errorf("accepted %s", entry)
 		}
+	}
+}
+
+// TestDamagedUsageEntryDoesNotHideLaterMessages: the entry stands alone. It is an
+// error, and the file stays open for a repair, but the answer after it counts.
+func TestDamagedUsageEntryDoesNotHideLaterMessages(t *testing.T) {
+	for _, fault := range []string{
+		`"kind":"cache_warm","usage":{"output":1}`,
+		`"kind":"cache_warm","usage":{"input":"1","output":1}`,
+		`"usage":{"input":1,"output":1}`,
+	} {
+		dir := t.TempDir()
+		writeSession(t, dir, "s.jsonl", []string{headerRow,
+			`{"type":"usage","id":"u","timestamp":"2026-12-26T00:00:01.000Z",` + fault + `}`, answer("a", 1002, "", "")})
+		obs, err := NewPi().Collect(context.Background(), adapter.Source{Tool: model.ToolPi, Path: filepath.Join(dir, "s.jsonl")})
+		if err == nil || obs.Checkpoint != nil || len(obs.Events) != 1 {
+			t.Errorf("%s: %d rows, checkpoint %v, %v", fault, len(obs.Events), obs.Checkpoint, err)
+		}
+	}
+}
+
+// TestOldCheckpointReadsUsageEntriesOnce: an older adapter passed the cache
+// refresh and the nested calls without a row. One full read adds only them.
+func TestOldCheckpointReadsUsageEntriesOnce(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	liveWrite(t, path, mustReadLivePath(t, filepath.Join("testdata", "pi-1.12.0", "fork.jsonl")))
+	src := adapter.Source{Tool: model.ToolPi, Path: path}
+	a := NewPi().(Adapter)
+	apply := openLedger(t)
+	full, err := a.Collect(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := adapter.Observation{
+		Events:   slices.DeleteFunc(slices.Clone(full.Events), func(e model.UsageEvent) bool { return e.DedupKey == pi1120Rows[4].key }),
+		Activity: slices.DeleteFunc(slices.Clone(full.Activity), func(c model.ActivityEvent) bool { return c.UsageDedupKey == "" }),
+	}
+	cp := *full.Checkpoint
+	var state map[string]any
+	if err := json.Unmarshal([]byte(cp.State), &state); err != nil {
+		t.Fatal(err)
+	}
+	delete(state, "version")
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.State = string(raw)
+	old.Checkpoint = &cp
+	apply(old, 8, 4)
+
+	next, err := a.CollectIncremental(ctx, src, &cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(next, 1, 2)
+	if idle, err := a.CollectIncremental(ctx, src, next.Checkpoint); err != nil || len(idle.Events) != 0 || idle.Checkpoint != nil {
+		t.Fatalf("second read after the upgrade: %d rows, %v", len(idle.Events), err)
 	}
 }

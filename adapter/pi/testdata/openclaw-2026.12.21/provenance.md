@@ -23,10 +23,12 @@ The adapter before this change found no source for this version and counted 0 to
 
 - OpenClaw 2026.8.1 and later writes no JSONL transcripts. They are in `agents/<id>/agent/openclaw-agent.sqlite`, table `transcript_events`.
 - 2026.9.5 adds cold archives and 2026.9.6 adds the column `event_zstd`.
+- 2026.9.5 to 2026.11.9 delete the rows of an archived session. 2026.11.10 and later keep them without content. The archive table stores the size, hash, number of entries and last entry, and the writer checks them. No archive is larger than 64 MiB after decompression.
+- A fork copies the visible branch with its entry ids. After a rewrite this is the copy, not the original. A fork stays in the database of its agent.
 - A compaction entry has no usage. 2026.11.10 and later writes it in a `custom` entry, `openclaw.compaction-attempt`.
 - 2026.11.5 and later marks an entry that a rewrite copied with `supersedesEntryId`. 2026.10.10 writes no mark.
 
-These version limits come from the published packages. The capture shows no rewrite copy, no `usageReport` with the state `unavailable`, and no nested tool message. Their tests use constructed rows.
+These version limits come from the published packages. The capture shows no rewrite copy, no divided archive, no archive without rows, no `usageReport` with the state `unavailable`, and no nested tool message. Their tests use constructed rows.
 
 ## Sanitization
 

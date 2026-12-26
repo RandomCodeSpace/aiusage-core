@@ -1,8 +1,11 @@
 package pi
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
 	"github.com/RandomCodeSpace/aiusage-core/model"
@@ -291,5 +296,201 @@ func TestOpenClawDatabaseFaultsStayVisible(t *testing.T) {
 	execSQL(t, db, `ALTER TABLE transcript_events RENAME COLUMN event_json TO body_json`)
 	if _, err := a.CollectIncremental(context.Background(), src, nil); !errors.Is(err, adapter.ErrSourceFormat) {
 		t.Fatalf("renamed column: %v", err)
+	}
+}
+
+// coldFixture returns the path where OpenClaw keeps the archive of the capture,
+// and the bytes of the archive.
+func coldFixture(t *testing.T, src adapter.Source) (string, []byte) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(openClawDBDir, "cold", "*.jsonl.zst"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("fixture archives = %v, %v", files, err)
+	}
+	dir := filepath.Join(filepath.Dir(filepath.Dir(src.Path)), "sessions", "cold")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, filepath.Base(files[0])), mustReadLivePath(t, files[0])
+}
+
+func unzip(t *testing.T, b []byte) []byte {
+	t.Helper()
+	raw, err := eventDecoder.DecodeAll(b, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func zip(t *testing.T, raw []byte) (packed []byte, hash string) {
+	t.Helper()
+	w, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	packed = w.EncodeAll(raw, nil)
+	sum := sha256.Sum256(packed)
+	return packed, hex.EncodeToString(sum[:])
+}
+
+// TestOpenClawArchiveWithoutRows: 2026.9.5 to 2026.11.9 delete the rows of an
+// archived session. Then only the archive table names the session.
+func TestOpenClawArchiveWithoutRows(t *testing.T) {
+	db, src := openClawDB(t)
+	apply := openLedger(t)
+	execFixture(t, db, "schema.sql", "before.sql")
+	live := collectDBStep(t, src, nil)
+	apply(live, 2, 1)
+
+	path, archive := coldFixture(t, src)
+	liveWrite(t, path, archive)
+	execSQL(t, db, "DELETE FROM transcript_events; DELETE FROM transcript_rewrite_watermarks;")
+	execFixture(t, db, "cold.sql")
+	execSQL(t, db, "DELETE FROM transcript_events")
+	full := collectDBStep(t, src, nil)
+	checkCaptureRows(t, "openclaw", openClawSession, src.Path, full.Events, openClaw20261221Rows)
+
+	// The session grew after the last read and before the archive step.
+	tail := collectDBStep(t, src, live.Checkpoint)
+	apply(tail, 5, 1)
+	if idle := collectDBStep(t, src, tail.Checkpoint); len(idle.Events) != 0 {
+		t.Fatalf("archived session was read again: %d", len(idle.Events))
+	}
+}
+
+// TestOpenClawDamagedArchiveIsReadAgain: the reader accepts an archive only with
+// the registered size, hash, number of entries and last entry.
+func TestOpenClawDamagedArchiveIsReadAgain(t *testing.T) {
+	rename := func(raw []byte) []byte {
+		return bytes.Replace(raw, []byte(`"kind":"event","row":{"seq":8,`), []byte(`"kind":"other","row":{"seq":8,`), 1)
+	}
+	for _, registered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("registered=%t", registered), func(t *testing.T) {
+			db, src := openClawDB(t)
+			execFixture(t, db, "schema.sql", "cold.sql")
+			path, archive := coldFixture(t, src)
+			damaged, hash := zip(t, rename(unzip(t, archive)))
+			if bytes.Equal(unzip(t, damaged), unzip(t, archive)) {
+				t.Fatal("the archive did not change")
+			}
+			liveWrite(t, path, damaged)
+			if registered {
+				// The hash agrees, but one record has an unknown kind.
+				if _, err := db.Exec(`UPDATE session_transcript_cold_archives SET archive_sha256 = ?, archive_bytes = ?`, hash, len(damaged)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			obs, err := NewOpenClaw().Collect(context.Background(), src)
+			if err == nil || obs.Checkpoint == nil {
+				t.Fatalf("damaged archive accepted with %d rows", len(obs.Events))
+			}
+			if !registered && len(obs.Events) != 0 {
+				t.Fatalf("rows from an archive with a wrong hash: %d", len(obs.Events))
+			}
+			if registered {
+				return
+			}
+			liveWrite(t, path, archive)
+			if next := collectDBStep(t, src, obs.Checkpoint); len(next.Events) != 7 {
+				t.Fatalf("repaired archive = %d rows, want 7", len(next.Events))
+			}
+		})
+	}
+}
+
+// TestOpenClawDividedArchive reads an archive in two chunks: one in a file and
+// one in the database. The parent row has only the totals.
+func TestOpenClawDividedArchive(t *testing.T) {
+	db, src := openClawDB(t)
+	execFixture(t, db, "schema.sql", "cold.sql")
+	execSQL(t, db, "DELETE FROM transcript_events")
+	path, archive := coldFixture(t, src)
+	lines := bytes.SplitAfter(unzip(t, archive), []byte("\n"))
+	cut := 0
+	for i, l := range lines {
+		if bytes.HasPrefix(l, []byte(`{"kind":"event","row":{"seq":13,`)) {
+			cut = i
+		}
+	}
+	if cut == 0 {
+		t.Fatal("entry 13 is not in the archive")
+	}
+	first, firstHash := zip(t, bytes.Join(lines[:cut], nil))
+	second, secondHash := zip(t, bytes.Join(lines[cut:], nil))
+	name := firstHash + ".jsonl.zst"
+	liveWrite(t, filepath.Join(filepath.Dir(path), name), first)
+	insert := `INSERT INTO session_transcript_cold_archive_chunks(session_id, chunk_index, archive_name, archive_sha256,
+		first_seq, last_seq, event_count, raw_bytes, archive_bytes, archive_blob) VALUES(?,?,?,?,?,?,?,0,?,?)`
+	if _, err := db.Exec(insert, openClawSession, 0, name, firstHash, 0, 12, 13, len(first), nil); err != nil {
+		t.Fatal(err)
+	}
+	if obs, err := NewOpenClaw().Collect(context.Background(), src); !errors.Is(err, adapter.ErrSourceFormat) || len(obs.Events) != 0 {
+		t.Fatalf("missing chunk: %d rows, %v", len(obs.Events), err)
+	}
+	if _, err := db.Exec(insert, openClawSession, 1, secondHash+".jsonl.zst", secondHash, 13, 26, 14, len(second), second); err != nil {
+		t.Fatal(err)
+	}
+	obs := collectDBStep(t, src, nil)
+	checkCaptureRows(t, "openclaw", openClawSession, src.Path, obs.Events, openClaw20261221Rows)
+}
+
+// TestOpenClawDamagedRowDoesNotHideLaterRows: row 25 has no usage, and row 26 is
+// a complete response.
+func TestOpenClawDamagedRowDoesNotHideLaterRows(t *testing.T) {
+	db, src := openClawDB(t)
+	execFixture(t, db, "schema.sql", "before.sql", "growth.sql", "compressed.sql")
+	execSQL(t, db, "UPDATE transcript_events SET event_json = NULL, event_zstd = x'01' WHERE seq = 25")
+	obs, err := NewOpenClaw().Collect(context.Background(), src)
+	if !errors.Is(err, adapter.ErrSourceFormat) {
+		t.Fatalf("damaged row: %v", err)
+	}
+	checkCaptureRows(t, "openclaw", openClawSession, src.Path, obs.Events, openClaw20261221Rows)
+	// The fault stays visible until the row is good again.
+	if _, err := NewOpenClaw().(Adapter).CollectIncremental(context.Background(), src, obs.Checkpoint); err == nil {
+		t.Fatal("the fault became silent")
+	}
+}
+
+// TestOpenClawForkOfCopyCountsOnce: a fork takes the visible branch. After a
+// rewrite this is the copy, and the original stays only in the parent.
+func TestOpenClawForkOfCopyCountsOnce(t *testing.T) {
+	for name, mark := range map[string]string{"unmarked": "", "marked": `,"supersedesEntryId":"a"`} {
+		// The fork comes before or after its parent in the order of the read.
+		for _, fork := range []string{"A", "T"} {
+			for _, restart := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/restart=%t", name, fork, restart), func(t *testing.T) {
+					db, src := openClawDB(t)
+					apply := openLedger(t)
+					execFixture(t, db, "schema.sql")
+					copied := answer("b", 1001, `,"appendMode":"side"`+mark, "")
+					insertEvents(t, db, "S", 0, headerRow, answer("a", 1001, "", ""), copied)
+					var cp *model.SourceCheckpoint
+					want := 2
+					if restart {
+						first := collectDBStep(t, src, nil)
+						if len(first.Events) != 1 || !strings.HasPrefix(first.Events[0].DedupKey, "openclaw|a|") {
+							t.Fatalf("original = %+v", first.Events)
+						}
+						apply(first, 1, 1)
+						cp, want = first.Checkpoint, 1
+					}
+					header := strings.Replace(headerRow, `"S"`, fmt.Sprintf(`%q,"parentSession":"S"`, fork), 1)
+					insertEvents(t, db, fork, 0, header, copied, answer("c", 1002, "", ""))
+					next := collectDBStep(t, src, cp)
+					apply(next, want, want)
+					for _, c := range next.Activity {
+						if strings.HasPrefix(c.UsageDedupKey, "openclaw|b|") {
+							t.Errorf("call names the usage of the copy: %+v", c)
+						}
+					}
+					// A later read of the fork alone still knows the copy.
+					insertEvents(t, db, fork, 3, answer("d", 1003, "", ""))
+					execSQL(t, db, `INSERT INTO transcript_rewrite_watermarks VALUES('`+fork+`','new',0)`)
+					apply(collectDBStep(t, src, next.Checkpoint), 1, 1)
+				})
+			}
+		}
 	}
 }

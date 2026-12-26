@@ -31,6 +31,7 @@ type entry struct {
 	// own provider and model.
 	Usage *usage `json:"usage"`
 	Model string `json:"model"` // usage entries only
+	Kind  string `json:"kind"`  // usage entries only: the source of the request
 	// CustomType and Data are read for one OpenClaw entry only: the compaction
 	// attempt. Data stays raw until the type is known, and attempt() then keeps
 	// the counters and the model.

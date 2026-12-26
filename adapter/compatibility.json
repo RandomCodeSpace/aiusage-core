@@ -739,9 +739,10 @@
         "Install @earendil-works/pi-coding-agent@1.12.0 from npm into a new directory and run it with Node 24. Use a temporary HOME, PI_CODING_AGENT_DIR, PI_CODING_AGENT_SESSION_DIR and working directory. Point the provider ollama at a local proxy in front of Ollama that logs only token counters. Set rates in models.json so that Pi writes a cost.",
         "Read a small file in one prompt. Continue the session with a tool that makes its own model request and with a bash call that waits for the prompt cache refresh. Fork the session with --fork, run a codemode script that calls read two times, and compact the fork.",
         "Copy the session file after each step. Replay with TestLive1120CacheWarmForkAndCompaction and compare with the proxy log. See adapter/pi/testdata/pi-1.12.0/provenance.md.",
-        "Run Pi 1.12.0 one more time, isolated in the same way, against a local openai-completions stub that reports nonzero reasoning, cache read and cache write tokens. Check the result with TestWriter1120ReasoningIsInsideOutput."
+        "Run Pi 1.12.0 one more time, isolated in the same way, against a local openai-completions stub that reports nonzero reasoning, cache read and cache write tokens. Check the result with TestWriter1120ReasoningIsInsideOutput.",
+        "Run Pi 1.12.0 two more times against a local stub with a temporary extension tool that starts a stored child session. The tool reports the child usage once as the result usage and once with pi.appendUsage. Check that the child request counts once with TestChildSessionUsageCountsOnce."
       ],
-      "sanitization": "Ids, order, times, models, counters and costs are original. Text, tool arguments, tool results and paths are placeholders, and fields that the adapter does not read are removed. The cost is calculated by Pi at the configured rates, which are not real prices. Hashes are in adapter/pi/testdata/pi-1.12.0/provenance.md. The 0.84.2 fixture keeps its own provenance.json. Live reasoning is zero or absent in every live fixture, because Ollama reports no reasoning count. The reasoning flag on the first surface does not come from that live fixture. It rests on the real Pi 1.12.0 writer, run against a local stub with stub counters (reasoning 120 inside output 500): fixture adapter/pi/testdata/pi-1.12.0/writer-1.12.0-reasoning.jsonl, test TestWriter1120ReasoningIsInsideOutput.",
+      "sanitization": "Ids, order, times, models, counters and costs are original. Text, tool arguments, tool results and paths are placeholders, and fields that the adapter does not read are removed. The cost is calculated by Pi at the configured rates, which are not real prices. Hashes are in adapter/pi/testdata/pi-1.12.0/provenance.md. The 0.84.2 fixture keeps its own provenance.json. Live reasoning is zero or absent in every live fixture, because Ollama reports no reasoning count. The reasoning flag on the first surface does not come from that live fixture. It rests on the real Pi 1.12.0 writer, run against a local stub with stub counters (reasoning 120 inside output 500): fixture adapter/pi/testdata/pi-1.12.0/writer-1.12.0-reasoning.jsonl, test TestWriter1120ReasoningIsInsideOutput. The adapter counts 14508 of the 14601 tokens of the capture. The other 93 are in toolResult.message.usage, which is excluded because the same request can also be in a child session file: fixtures adapter/pi/testdata/pi-1.12.0/writer-nested (real Pi 1.12.0 writer, stub counters), test TestChildSessionUsageCountsOnce.",
       "surfaces": [
         {
           "name": "session JSONL with a prompt cache refresh (1.12.0)",
@@ -942,7 +943,12 @@
           "required_anchors": [
             "transcript_events",
             "session_transcript_cold_archives",
+            "generation",
             "archive_name",
+            "archive_sha256",
+            "archive_bytes",
+            "event_count",
+            "last_seq",
             "kind=event",
             "row.seq",
             "row.event_json"
