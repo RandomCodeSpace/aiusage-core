@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "session_id": "1797760800000_4RnEx",
+  "source": "desktop",
+  "pid": 0,
+  "started_at": "2026-12-20T10:00:00.000Z",
+  "ended_at": "2026-12-26T18:51:54.925Z",
+  "exit_code": 1,
+  "status": "failed",
+  "interactive": true,
+  "provider": "openai-compatible",
+  "model": "glm-5.3-flash:cloud",
+  "cwd": "/workspace/project",
+  "workspace_root": "/workspace/project",
+  "enable_tools": true,
+  "enable_spawn": false,
+  "enable_teams": false,
+  "prompt": "redacted",
+  "metadata": {
+    "title": "redacted",
+    "sessionHistoryOrigin": {
+      "mode": "import",
+      "trigger": "claude-code"
+    },
+    "importedFrom": {
+      "tool": "claude-code",
+      "sourceSessionId": "11111111-2222-4333-8444-555555555555",
+      "sourcePath": "/workspace/project/source.jsonl",
+      "importedAt": "2026-12-26T18:51:16.139Z",
+      "sourceProvider": "anthropic",
+      "sourceModel": "claude-opus-5-6"
+    },
+    "totalCost": 0,
+    "aggregatedAgentsCost": 0,
+    "usage": {
+      "inputTokens": 5543,
+      "outputTokens": 104,
+      "cacheReadTokens": 1900,
+      "cacheWriteTokens": 160,
+      "totalCost": 0
+    },
+    "aggregateUsage": {
+      "inputTokens": 5543,
+      "outputTokens": 104,
+      "cacheReadTokens": 1900,
+      "cacheWriteTokens": 160,
+      "totalCost": 0
+    },
+    "terminal_marker": "failed_external_process_exit",
+    "terminal_marker_at": "2026-12-26T18:51:54.925Z",
+    "terminal_marker_pid": 0,
+    "terminal_marker_source": "stale_session_reconciler"
+  },
+  "messages_path": "/workspace/project/1797760800000_4RnEx.messages.json"
+}

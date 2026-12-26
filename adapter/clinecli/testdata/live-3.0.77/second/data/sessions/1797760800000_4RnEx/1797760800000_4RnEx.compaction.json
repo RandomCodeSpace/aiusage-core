@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-26T18:51:32.168Z",
+  "conversation_id": "1797760800000_4RnEx",
+  "source_message_count": 5,
+  "source_prefix_hash": "redacted",
+  "source_last_message_key": "id:09613487-fd70-4385-bdec-ae266338949a",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "redacted"
+        }
+      ],
+      "metadata": {
+        "kind": "compaction_summary",
+        "displayRole": "system",
+        "userRunSpan": 1,
+        "tokensBefore": 369,
+        "generatedAt": 1798311092168
+      }
+    },
+    {
+      "id": "09613487-fd70-4385-bdec-ae266338949a",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "redacted"
+        }
+      ],
+      "ts": 1798311089681
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-26T18:51:33.143Z",
+  "agent": "lead",
+  "sessionId": "1797760800000_4RnEx",
+  "origin": {
+    "source": "desktop",
+    "mode": "import",
+    "sessionId": "1797760800000_4RnEx",
+    "trigger": "claude-code"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "redacted"
+        }
+      ],
+      "ts": 1797760800000,
+      "id": "m40zJ56TGTtHA0AgNi1Py"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_synthetic1",
+          "name": "Read",
+          "input": {}
+        }
+      ],
+      "ts": 1797760802000,
+      "modelInfo": {
+        "id": "claude-opus-5-6",
+        "provider": "anthropic"
+      },
+      "metrics": {
+        "inputTokens": 3,
+        "outputTokens": 41,
+        "cacheReadTokens": 900,
+        "cacheWriteTokens": 100,
+        "cost": 0
+      },
+      "id": "q-CRjR5argsIRORaiLBSE"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "name": "Read",
+          "tool_use_id": "toolu_synthetic1",
+          "content": "redacted"
+        }
+      ],
+      "ts": 1797760803000,
+      "id": "FubtYonDoZmrw_GGt8OtG"
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "redacted"
+        }
+      ],
+      "ts": 1797760805000,
+      "modelInfo": {
+        "id": "claude-opus-5-6",
+        "provider": "anthropic"
+      },
+      "metrics": {
+        "inputTokens": 5,
+        "outputTokens": 7,
+        "cacheReadTokens": 1000,
+        "cacheWriteTokens": 60,
+        "cost": 0
+      },
+      "id": "PgoeGRSz_uIkaZn4ZuGbL"
+    },
+    {
+      "id": "09613487-fd70-4385-bdec-ae266338949a",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "redacted"
+        }
+      ],
+      "ts": 1798311089681
+    },
+    {
+      "id": "msg_U6SiOx3v",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "redacted"
+        },
+        {
+          "type": "text",
+          "text": "redacted"
+        }
+      ],
+      "ts": 1798311093137,
+      "modelInfo": {
+        "id": "glm-5.3-flash:cloud",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 5535,
+        "outputTokens": 56,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    }
+  ],
+  "system_prompt": "redacted"
+}

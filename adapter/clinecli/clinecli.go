@@ -77,6 +77,28 @@
 // stream). A collision across two sessions is unrepresentable rather than
 // merely improbable.
 //
+// # Copied messages are not usage of the session
+//
+// Cline writes messages with their old metrics into new sessions. A fork and a
+// checkpoint restore copy the messages of the source session, with the same ids
+// and timestamps, under a new session id. Since 3.0.61 Cline can also import
+// sessions of Claude Code, Codex and OpenCode, and the messages keep the usage
+// that the other tool recorded. That usage is already counted: in the source
+// session, or by the adapter of the other tool. The dedup key cannot catch it,
+// because the session id is different. So a message counts only when it is as new
+// as the session that holds it. The session id starts with the creation time in
+// milliseconds. An imported session keeps the original start time in its id, so
+// there the limit is `metadata.importedFrom.importedAt` in the sidecar. If the
+// source session is deleted before the first collection, its usage is lost: this
+// understates, and never counts twice.
+//
+// # Usage that Cline does not write
+//
+// Since 3.0.66 outputTokens excludes the reasoning tokens that a provider
+// reports, and the message document has no field for them. The usage of the
+// request that summarizes a conversation for compaction is not in the document
+// either. Both are missing here, because they are not on disk.
+//
 // # Activity
 //
 // A tool call lives in the SAME assistant message as the metrics it was billed
@@ -120,9 +142,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -163,6 +187,9 @@ const (
 	roleAssistant = "assistant"
 	// blockToolUse is the content-block type of a tool call.
 	blockToolUse = "tool_use"
+
+	// originImport is the origin mode of a session imported from another tool.
+	originImport = "import"
 
 	// Source.Meta keys carrying the index metadata Collect reuses.
 	metaSession  = "session"
@@ -535,7 +562,9 @@ func (a Adapter) build(d document, src adapter.Source) adapter.Observation {
 	if agent == "" {
 		agent = defaultAgent
 	}
-	project := a.project(src)
+	side := readSidecar(src.Path)
+	project := a.project(src, side)
+	ownSince, imported := ownMessagesSince(d, sessionID, side)
 	fallbackTime := parseISO(d.UpdatedAt)
 
 	var (
@@ -545,6 +574,9 @@ func (a Adapter) build(d document, src adapter.Source) adapter.Observation {
 	for _, m := range d.Messages {
 		if !strings.EqualFold(strings.TrimSpace(m.Role), roleAssistant) {
 			continue // only an assistant message carries usage or tool calls
+		}
+		if (m.TS > 0 && m.TS < ownSince) || (m.TS <= 0 && imported) {
+			continue // copied from another session, which already accounts for it
 		}
 		msgID := strings.TrimSpace(m.ID)
 		if msgID == "" {
@@ -570,41 +602,68 @@ func (a Adapter) build(d document, src adapter.Source) adapter.Observation {
 
 // project resolves the workspace path an event is attributed to: the index's
 // cwd when discovery had one, else the session sidecar written next to the
-// message document, else a constant label. The sidecar is only opened on the
-// fallback path, and only for a document that changed, so the common case costs
-// no extra read.
-func (a Adapter) project(src adapter.Source) string {
+// message document, else a constant label.
+func (a Adapter) project(src adapter.Source, side sessionFile) string {
 	if v := strings.TrimSpace(src.Meta[metaCwd]); v != "" {
 		return v
 	}
-	if v := sidecarProject(src.Path); v != "" {
+	if v := strings.TrimSpace(side.Cwd); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(side.WorkspaceRoot); v != "" {
 		return v
 	}
 	return defaultProject
 }
 
-// sidecarProject reads <session id>.json beside the message document for its
-// cwd. The sidecar also holds the user's prompt, the system prompt and the
-// running usage accumulator; none of the three has a field in `sessionFile` to
-// decode into, so none of them becomes a value here.
-func sidecarProject(messagesPath string) string {
+// readSidecar reads <session id>.json beside the message document for its cwd
+// and its import marker. The sidecar also holds the user's prompt, the system
+// prompt and the running usage accumulator; none of the three has a field in
+// `sessionFile` to decode into, so none of them becomes a value here. A missing
+// or broken sidecar gives the zero value: subagent documents have none.
+func readSidecar(messagesPath string) sessionFile {
+	var s sessionFile
 	base := filepath.Base(messagesPath)
 	id := strings.TrimSuffix(base, messagesSuffix)
 	if id == base {
-		return ""
+		return s
 	}
 	raw, err := os.ReadFile(filepath.Join(filepath.Dir(messagesPath), id+".json"))
 	if err != nil {
-		return ""
+		return s
 	}
-	var s sessionFile
-	if err := json.Unmarshal(raw, &s); err != nil && s.Cwd == "" {
-		return ""
+	_ = json.Unmarshal(raw, &s) // a wrong type in one field keeps the others
+	return s
+}
+
+// ownMessagesSince returns the unix millisecond from which messages belong to
+// this session, and whether the session was imported. Older messages are copies
+// (see the package comment). Zero means that the session names no such time.
+func ownMessagesSince(d document, sessionID string, side sessionFile) (int64, bool) {
+	since := sessionIDTime(sessionID)
+	if at := parseISO(side.Metadata.ImportedFrom.ImportedAt); !at.IsZero() {
+		return max(since, at.UnixMilli()), true
 	}
-	if v := strings.TrimSpace(s.Cwd); v != "" {
-		return v
+	if strings.EqualFold(strings.TrimSpace(d.Origin.Mode), originImport) {
+		// Cline writes importedAt last. Without it the import is not complete,
+		// and the document holds only messages of the other tool.
+		return math.MaxInt64, true
 	}
-	return strings.TrimSpace(s.WorkspaceRoot)
+	return since, false
+}
+
+// sessionIDTime returns the creation time in a session id of Cline's own form,
+// <13-digit unix milliseconds>_<random>, or zero for any other id.
+func sessionIDTime(sessionID string) int64 {
+	stamp, _, found := strings.Cut(sessionID, "_")
+	if !found || len(stamp) != 13 {
+		return 0
+	}
+	ms, err := strconv.ParseInt(stamp, 10, 64)
+	if err != nil || ms < 0 {
+		return 0
+	}
+	return ms
 }
 
 // dedupKey is the persisted usage key. Message ids are minted by the CLI rather
@@ -716,7 +775,13 @@ type document struct {
 	SessionID string    `json:"sessionId"`
 	Agent     string    `json:"agent"`
 	UpdatedAt string    `json:"updated_at"`
+	Origin    origin    `json:"origin"`
 	Messages  []message `json:"messages"`
+}
+
+// origin says how the session started: "user", "import", "subagent", ...
+type origin struct {
+	Mode string `json:"mode"`
 }
 
 // message is one conversation message. `content` is held as raw bytes and
@@ -760,11 +825,16 @@ type contentBlock struct {
 }
 
 // sessionFile is the per-session sidecar reduced to the two path fields the
-// project attribution needs. Its `prompt`, `metadata.systemPrompt` and
-// `metadata.usage` accumulator have no field here.
+// project attribution needs and the time of an import. Its `prompt`,
+// `metadata.systemPrompt` and `metadata.usage` accumulator have no field here.
 type sessionFile struct {
 	Cwd           string `json:"cwd"`
 	WorkspaceRoot string `json:"workspace_root"`
+	Metadata      struct {
+		ImportedFrom struct {
+			ImportedAt string `json:"importedAt"`
+		} `json:"importedFrom"`
+	} `json:"metadata"`
 }
 
 // toolCalls returns the message's tool_use blocks, in document order. A block

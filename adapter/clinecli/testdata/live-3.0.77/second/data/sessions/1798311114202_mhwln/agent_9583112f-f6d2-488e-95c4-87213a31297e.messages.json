@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-26T18:52:02.998Z",
+  "agent": "subagent",
+  "sessionId": "1798311114202_mhwln__agent_9583112f-f6d2-488e-95c4-87213a31297e",
+  "taskType": "subagent_task",
+  "origin": {
+    "source": "cli",
+    "mode": "subagent",
+    "sessionId": "1798311114202_mhwln__agent_9583112f-f6d2-488e-95c4-87213a31297e",
+    "parentThreadId": "1798311114202_mhwln",
+    "subagent": "agent_9583112f-f6d2-488e-95c4-87213a31297e",
+    "version": "3.0.77"
+  },
+  "messages": [
+    {
+      "id": "3ffe5547-5abb-429d-9556-69e80fec132b",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "redacted"
+        }
+      ],
+      "ts": 1798311122108
+    },
+    {
+      "id": "msg_wrR9952t",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "redacted"
+        }
+      ],
+      "ts": 1798311122964,
+      "modelInfo": {
+        "id": "glm-5.3-flash:cloud",
+        "provider": "openai-compatible"
+      },
+      "metrics": {
+        "inputTokens": 2133,
+        "outputTokens": 3,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0
+      }
+    }
+  ]
+}
