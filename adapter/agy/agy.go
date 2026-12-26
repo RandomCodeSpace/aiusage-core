@@ -1,4 +1,9 @@
-// Package agy implements an AGGREGATE adapter for the Antigravity CLI.
+// Package agy implements an adapter for the Antigravity CLI.
+//
+// It reads two surfaces. The conversation transcripts that the CLI writes itself
+// give one usage event per model call, from version 1.6.4 on; see transcript.go.
+// Print-mode streams that a user captured give one cumulative snapshot per
+// conversation, unless its transcript already reports the calls.
 //
 // Antigravity 1.1.22 reports authoritative cumulative conversation usage in
 // print-mode stream JSON result records. The terminal step_update for the same
@@ -153,6 +158,9 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 				return nil // skip unreadable entries, keep walking
 			}
 			if d.IsDir() {
+				if isTranscriptChunks(path) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if !geminishape.HasUsageExt(path) {
@@ -165,9 +173,13 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 				return nil
 			}
 			seen[path] = struct{}{}
+			class := model.Aggregate
+			if transcriptConversation(path) != "" {
+				class = model.EventLevel
+			}
 			srcs = append(srcs, adapter.Source{
 				Tool:  model.ToolAgy,
-				Class: model.Aggregate,
+				Class: class,
 				Path:  path,
 				Label: "Antigravity turns: " + path,
 				Meta:  map[string]string{"root": root},
@@ -196,6 +208,10 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
 	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS {
 		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
+	}
+
+	if conversation := transcriptConversation(src.Path); conversation != "" {
+		return collectTranscript(src, conversation, size, mtimeNS)
 	}
 
 	now := time.Now().UTC()
@@ -273,7 +289,17 @@ func collectStreamFile(src adapter.Source, size, mtimeNS int64, now time.Time) (
 		return adapter.Observation{}, fmt.Errorf("agy: read %s: %w", src.Path, err)
 	}
 
-	obs := adapter.Observation{Snapshots: res.Snapshots}
+	var obs adapter.Observation
+	for _, s := range res.Snapshots {
+		reported, err := transcriptReports(src.Meta["root"], s.SessionID)
+		if err != nil {
+			// Unknown ownership: hold the source back rather than count twice.
+			return adapter.Observation{}, fmt.Errorf("agy: read transcript of %s: %w", s.SessionID, err)
+		}
+		if !reported {
+			obs.Snapshots = append(obs.Snapshots, s)
+		}
+	}
 	if res.ScanErr == nil && res.FormatErr == nil {
 		obs.Checkpoint = &model.SourceCheckpoint{
 			Tool: model.ToolAgy, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
@@ -359,11 +385,11 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 				SessionID:       rec.Result.ConversationID,
 				Project:         metaProject,
 				ObservedTime:    now,
-				InputTokens:     u.InputTokens - u.CacheReadTokens,
+				InputTokens:     u.InputTokens,
 				OutputTokens:    u.OutputTokens,
 				CacheReadTokens: u.CacheReadTokens,
 				ReasoningTokens: u.ThinkingTokens,
-				TotalTokens:     u.TotalTokens,
+				TotalTokens:     u.TotalTokens + u.CacheReadTokens,
 				SourcePath:      path,
 				Raw:             string(raw),
 			}
@@ -389,6 +415,10 @@ func readStreamFile(path string, now time.Time) (streamReadResult, error) {
 	return out, nil
 }
 
+// normalizeStreamUsage validates one cumulative usage object. input_tokens holds
+// the uncached input only, and total_tokens is input + output without the cache
+// reads. The 1.6.4 capture proves it: one call reports input 2,777 beside
+// cache_read 11,903. Cache reads can therefore be larger than the input.
 func normalizeStreamUsage(raw *streamUsageRecord) (streamUsage, error) {
 	if raw.InputTokens == nil || raw.OutputTokens == nil || raw.ThinkingTokens == nil || raw.CacheReadTokens == nil || raw.TotalTokens == nil {
 		return streamUsage{}, streamFormatError("usage is missing a required token counter")
@@ -408,9 +438,6 @@ func normalizeStreamUsage(raw *streamUsageRecord) (streamUsage, error) {
 	}
 	if u.ThinkingTokens > u.OutputTokens {
 		return streamUsage{}, streamFormatError("usage thinking_tokens exceeds output_tokens")
-	}
-	if u.CacheReadTokens > u.InputTokens {
-		return streamUsage{}, streamFormatError("usage cache_read_tokens exceeds input_tokens")
 	}
 	return u, nil
 }

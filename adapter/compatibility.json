@@ -375,26 +375,92 @@
     {
       "tool": "agy",
       "harness": "Google Antigravity",
-      "version": "1.1.22",
-      "captured_at": "2026-08-31T14:05:31Z",
+      "version": "1.6.4",
+      "captured_at": "2026-12-26T18:51:52Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
         "agy --version",
-        "agy --print '<bounded arithmetic prompt>' --mode plan --sandbox --model gemini-3.7-flash-high --effort high --output-format stream-json --print-timeout 90s | tee -a '<temporary stable capture>.jsonl'",
-        "agy --conversation '<captured conversation id>' --print '<second bounded arithmetic prompt>' --mode plan --sandbox --model gemini-3.7-flash-high --effort high --output-format stream-json --print-timeout 90s | tee -a '<temporary stable capture>.jsonl'"
+        "Create an empty temporary working directory. Start the program with env -i, the real HOME for the existing login, and AGY_CLI_DISABLE_AUTO_UPDATE=true.",
+        "agy --print '<bounded arithmetic prompt>' --mode plan --sandbox --no-server --model gemini-4-hydrogen-high --effort high --output-format stream-json --print-timeout 90s --log-file '<temporary capture>/agy.log' | tee -a '<temporary capture>.jsonl'",
+        "agy --conversation '<captured conversation id>' --print '<second bounded arithmetic prompt>' --mode plan --sandbox --no-server --model gemini-4-hydrogen-high --effort high --output-format stream-json --print-timeout 90s --log-file '<temporary capture>/agy.log' | tee -a '<temporary capture>.jsonl'",
+        "Copy <data root>/brain/<captured conversation id>/.system_generated/logs/transcript_full.jsonl of this conversation only."
       ],
-      "sanitization": "Kept event ordering, model, status, step indices, turn count, and every usage counter. Replaced the conversation UUID with one fixed UUID, replaced response text, set durations to zero, and removed init cwd, tools, permission mode, and expanded-command content.",
+      "sanitization": "Kept event and record order, model, status, step indices, turn count, record times and every usage counter. Replaced the conversation id and the response ids, replaced prompt, response and thinking text by a placeholder, set durations to zero, and removed init cwd, tools, permission mode, and expanded-command content.",
       "surfaces": [
         {
           "name": "print-mode stream JSONL",
+          "origin": "live",
+          "fixture": "adapter/agy/testdata/live-1.6.4.jsonl",
+          "package": "./adapter/agy",
+          "oracle": "TestCollectLive164Stream",
+          "discriminator": "event=result with cumulative result.usage",
+          "required_anchors": [
+            "event",
+            "init.model",
+            "result.conversation_id",
+            "result.status",
+            "result.num_turns",
+            "result.usage.input_tokens",
+            "result.usage.output_tokens",
+            "result.usage.thinking_tokens",
+            "result.usage.cache_read_tokens",
+            "result.usage.total_tokens"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": true
+          }
+        },
+        {
+          "name": "conversation transcript JSONL",
+          "origin": "live",
+          "fixture": "adapter/agy/testdata/transcript-1.6.4.jsonl",
+          "package": "./adapter/agy",
+          "oracle": "TestCollectLive164Transcript",
+          "discriminator": "PLANNER_RESPONSE record with response_id and token counters",
+          "required_anchors": [
+            "type",
+            "created_at",
+            "model",
+            "input_tokens",
+            "cache_read_tokens",
+            "output_tokens",
+            "response_id"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "print-mode stream JSONL (older capture, 1.1.22)",
           "origin": "live",
           "fixture": "adapter/agy/testdata/live-2026-08-31.jsonl",
           "package": "./adapter/agy",
           "oracle": "TestCollectLiveStreamFixture",
           "discriminator": "event=result with cumulative result.usage",
-          "required_anchors": ["event", "init.model", "result.conversation_id", "result.status", "result.num_turns", "result.usage.input_tokens", "result.usage.output_tokens", "result.usage.thinking_tokens", "result.usage.cache_read_tokens", "result.usage.total_tokens"],
+          "required_anchors": [
+            "event",
+            "init.model",
+            "result.conversation_id",
+            "result.status",
+            "result.num_turns",
+            "result.usage.input_tokens",
+            "result.usage.output_tokens",
+            "result.usage.thinking_tokens",
+            "result.usage.cache_read_tokens",
+            "result.usage.total_tokens"
+          ],
           "evidence": {
             "nonzero_usage": true,
             "nonzero_vendor_cost": false,
@@ -406,9 +472,20 @@
         }
       ],
       "traps": [
-        {"name": "split-identity", "package": "./adapter/agy", "test": "TestCollectLiveStreamFixture"},
-        {"name": "cumulative-vs-event", "package": "./adapter/agy", "test": "TestCollectLiveStreamFixture"},
-        {"name": "assigned-not-accumulated", "not_applicable": "Agy 1.1.22 stream result usage exposes cumulative input, output, thinking, cache-read, and total counters; it has no last-value assigned-token column."}
+        {
+          "name": "split-identity",
+          "package": "./adapter/agy",
+          "test": "TestStreamAndTranscriptCountOnce"
+        },
+        {
+          "name": "cumulative-vs-event",
+          "package": "./adapter/agy",
+          "test": "TestCollectLive164Stream"
+        },
+        {
+          "name": "assigned-not-accumulated",
+          "not_applicable": "Agy 1.6.4 streams report cumulative counters and its transcripts report one immutable record per model call; neither has a last-value assigned-token column."
+        }
       ],
       "gaps": []
     },

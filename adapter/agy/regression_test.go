@@ -25,7 +25,7 @@ func TestResultStatusPreservesCumulativeUsage(t *testing.T) {
 				t.Fatalf("result=%+v,%v", obs, err)
 			}
 			s := obs.Snapshots[0]
-			if s.InputTokens != 100 || s.CacheReadTokens != 900 || s.OutputTokens != 200 || s.TotalTokens != 1200 || s.ReasoningTokens != 100 {
+			if s.InputTokens != 1000 || s.CacheReadTokens != 900 || s.OutputTokens != 200 || s.TotalTokens != 2100 || s.ReasoningTokens != 100 {
 				t.Fatalf("cached/cumulative accounting=%+v", s)
 			}
 			var raw struct {
