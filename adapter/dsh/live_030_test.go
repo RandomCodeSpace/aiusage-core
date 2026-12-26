@@ -240,6 +240,68 @@ func TestLive030RC5ForkCountsParentHistoryOnce(t *testing.T) {
 	})
 }
 
+// A fork can be read before its end marker is on disk. The adapter before this
+// change stored the copies under the child, and a copied call without a message
+// counted twice.
+func TestForkReadBeforeSeedMarkerNamesParent(t *testing.T) {
+	parent := fixture030(t, "live-0.3.0-rc.5-fork-parent.jsonl")
+	child := fixture030(t, "live-0.3.0-rc.5-fork-child.jsonl")
+	// Without its message, the first call has a key of session and seq.
+	parent = append(parent[:2:2], parent[3:]...)
+	child = append(child[:2:2], child[3:]...)
+	marker := 0
+	for i, line := range child {
+		if strings.Contains(line, `"session/end-seed"`) {
+			marker = i
+		}
+	}
+	home := t.TempDir()
+	ledger := newLedger(t, home)
+	plantFile(t, home, forkChild, "session.v4.jsonl.zstd", child[:marker])
+	ledger.pass(1, 4, 5)
+	plantFile(t, home, forkParent, "session.v4.jsonl.zstd", parent)
+	ledger.pass(2, 3, 2)
+	plantFile(t, home, forkChild, "session.v4.jsonl.zstd", child)
+	ledger.pass(2, 1, 0)
+
+	rows, err := ledger.ListEvents(context.Background(), store.Filter{})
+	if err != nil || len(rows) != 8 {
+		t.Fatalf("rows = %d, %v", len(rows), err)
+	}
+	for _, row := range rows {
+		want := forkParent
+		if row.DedupKey == "dsh|msg|88fea4b2-971e-4a87-819a-9c7363a0918c" {
+			want = forkChild
+		}
+		if row.SessionID != want {
+			t.Errorf("%s has session %s", row.DedupKey, row.SessionID)
+		}
+	}
+}
+
+// If the marker itself is damaged, the child's own call names the parent. Its
+// usage is still read, and it still counts one time after a repair.
+func TestForkWithDamagedSeedMarkerCountsOnce(t *testing.T) {
+	lines := fixture030(t, "live-0.3.0-rc.5-fork-child.jsonl")
+	marker := len(lines) - 2
+	frame := zstdFrames(t, [][]string{lines[marker : marker+1]})
+	frame[len(frame)-1] ^= 1
+	head, tail := zstdFrames(t, [][]string{lines[:marker]}), zstdFrames(t, [][]string{lines[marker+1:]})
+	damaged, err := collectBytes(t, bytes.Join([][]byte{head, frame, tail}, nil))
+	if err == nil || damaged.Checkpoint != nil || len(damaged.Events) != 6 || len(damaged.TurnContexts) != 0 {
+		t.Fatalf("damaged = %d events, %+v, %v", len(damaged.Events), damaged.Checkpoint, err)
+	}
+	repaired, err := collectBytes(t, zstdFrames(t, [][]string{lines}))
+	if err != nil || len(repaired.Events) != 6 {
+		t.Fatalf("repaired = %d events, %v", len(repaired.Events), err)
+	}
+	for i, ev := range damaged.Events {
+		if ev.SessionID != forkParent || ev.DedupKey != repaired.Events[i].DedupKey {
+			t.Errorf("event = %+v", ev)
+		}
+	}
+}
+
 // The agent preset is a header field, so it is true only for the child's own
 // records. This capture has no preset; the test adds one.
 func TestForkSeedMarkerWithholdsParentContext(t *testing.T) {
@@ -285,6 +347,42 @@ func TestLive030RC5CompactionSummariesCount(t *testing.T) {
 	}
 }
 
+// DSH always writes compactionId, and both counters when it writes usage. The
+// adapter before this change stored zero for a renamed counter, and it used the
+// child session as the key of a copied summary without an id.
+func TestCompactionSummaryRequiredAnchorsHoldCheckpoint(t *testing.T) {
+	lines := fixture030(t, "live-0.3.0-rc.5-compaction.jsonl")
+	summary := lines[4]
+	for name, damaged := range map[string]string{
+		"input":        strings.Replace(summary, `"inputTokens"`, `"input"`, 1),
+		"output":       strings.Replace(summary, `"outputTokens"`, `"output"`, 1),
+		"all counters": strings.NewReplacer(`"inputTokens"`, `"input"`, `"outputTokens"`, `"output"`, `"cacheReadTokens"`, `"cached"`).Replace(summary),
+		"counter type": strings.Replace(summary, `"inputTokens":231`, `"inputTokens":"231"`, 1),
+		"id":           strings.Replace(summary, `"compactionId"`, `"id"`, 1),
+		"empty id":     strings.Replace(summary, `a334afcf-36b7-4641-be52-6aa38f9f1154`, ``, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if damaged == summary {
+				t.Fatal("nothing was damaged")
+			}
+			bad := append([]string(nil), lines...)
+			bad[4] = damaged
+			path := plantFile(t, t.TempDir(), compacted, "session.v4.jsonl", bad)
+			obs, err := New().Collect(context.Background(), adapter.Source{Tool: model.ToolDSH, Path: path})
+			if !errors.Is(err, adapter.ErrSourceFormat) || obs.Checkpoint != nil || len(obs.Events) != 3 {
+				t.Fatalf("damaged %s = %d events, %+v, %v", name, len(obs.Events), obs.Checkpoint, err)
+			}
+		})
+	}
+	// DSH omits usage when the provider reports none.
+	lines[4] = `{"type":"compaction/summary","seq":23,"time":1798311695292,"data":{"compactionId":"c"}}`
+	path := plantFile(t, t.TempDir(), compacted, "session.v4.jsonl", lines)
+	obs, err := New().Collect(context.Background(), adapter.Source{Tool: model.ToolDSH, Path: path})
+	if err != nil || obs.Checkpoint == nil || len(obs.Events) != 3 {
+		t.Fatalf("summary without usage = %d events, %v", len(obs.Events), err)
+	}
+}
+
 // DSH wrote this file, but a local stub sent the counters: usage of 1000 prompt
 // (600 cached) and 11 output tokens, and then an error finish.
 func TestWriter030RC5FailedAttemptCounts(t *testing.T) {
@@ -309,6 +407,31 @@ func TestWriter030RC5FailedAttemptCounts(t *testing.T) {
 	lines[2] = strings.Replace(lines[2], `"seq":16`, `"seq":17`, 1)
 	if copied := collect(lines); copied.DedupKey != ev.DedupKey {
 		t.Fatalf("copied attempt key = %s", copied.DedupKey)
+	}
+}
+
+// DSH gives each stream chunk a time, and each usage chunk both counters. The time
+// is part of the key: without it, attempts of two sessions could be one row.
+func TestFailedAttemptRequiredAnchorsHoldCheckpoint(t *testing.T) {
+	lines := fixture030(t, "writer-0.3.0-rc.5-attempt.jsonl")
+	attempt := lines[2]
+	for name, damaged := range map[string]string{
+		"input":        strings.Replace(attempt, `"inputTokens"`, `"input"`, 1),
+		"output":       strings.Replace(attempt, `"outputTokens"`, `"output"`, 1),
+		"usage":        strings.Replace(attempt, `"usage":{`, `"tokens":{`, 1),
+		"counter type": strings.Replace(attempt, `"inputTokens":400`, `"inputTokens":"400"`, 1),
+		"stream time":  strings.Replace(attempt, `"time":1798311651261`, `"at":1798311651261`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if damaged == attempt {
+				t.Fatal("nothing was damaged")
+			}
+			path := plantFile(t, t.TempDir(), "s", "session.v4.jsonl", []string{lines[0], lines[1], damaged})
+			obs, err := New().Collect(context.Background(), adapter.Source{Tool: model.ToolDSH, Path: path})
+			if !errors.Is(err, adapter.ErrSourceFormat) || obs.Checkpoint != nil || len(obs.Events) != 0 {
+				t.Fatalf("damaged %s = %+v, %+v, %v", name, obs.Events, obs.Checkpoint, err)
+			}
+		})
 	}
 }
 
@@ -360,7 +483,8 @@ func TestSourceEventSeqsRanges(t *testing.T) {
 			t.Errorf("%s stored as %s, %v", raw, back, err)
 		}
 	}
-	for _, raw := range []string{`["13"]`, `[[13]]`, `[[17,13]]`, `[[-9223372036854775808,9223372036854775807]]`, `{}`} {
+	for _, raw := range []string{`["13"]`, `[[13]]`, `[[17,13]]`, `[[-9223372036854775808,9223372036854775807]]`, `{}`,
+		`[null]`, `[[null,17]]`, `[[13,null]]`, `[-1]`, `[[-1,-1]]`} {
 		var r seqRanges
 		if err := r.UnmarshalJSON([]byte(raw)); err == nil || r == nil {
 			t.Errorf("%s was accepted: %v", raw, r)

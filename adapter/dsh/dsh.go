@@ -398,17 +398,17 @@ func (r *seqRanges) UnmarshalJSON(b []byte) error {
 	}
 	*r = make(seqRanges, 0, len(items))
 	for _, item := range items {
-		var pair []int64
-		var one int64
+		var pair []*int64 // a null must not become seq 0
+		var one *int64
 		if err := json.Unmarshal(item, &one); err == nil {
-			pair = []int64{one, one}
+			pair = []*int64{one, one}
 		} else if err := json.Unmarshal(item, &pair); err != nil {
 			return err
 		}
-		if len(pair) != 2 || pair[0] != pair[1] && (pair[0] < 0 || pair[1] < pair[0]) {
-			return errors.New("sourceEventSeqs range is not an ascending pair")
+		if len(pair) != 2 || pair[0] == nil || pair[1] == nil || *pair[0] < 0 || *pair[1] < *pair[0] {
+			return errors.New("sourceEventSeqs entry is not a seq or an ascending pair")
 		}
-		*r = append(*r, [2]int64{pair[0], pair[1]})
+		*r = append(*r, [2]int64{*pair[0], *pair[1]})
 	}
 	return nil
 }
@@ -454,6 +454,12 @@ type tokenUsage struct {
 	CacheReadTokens *int64 `json:"cacheReadTokens"`
 	CacheWriteTok   *int64 `json:"cacheWriteTokens"`
 	ReasoningTokens *int64 `json:"reasoningTokens"`
+}
+
+// reported tells whether both counters that DSH always writes are present. Without
+// this check a renamed counter reads as zero.
+func (u tokenUsage) reported() bool {
+	return u.InputTokens != nil && u.OutputTokens != nil
 }
 
 func (u tokenUsage) allZero() bool {
@@ -513,10 +519,14 @@ type streamUsage []struct {
 	} `json:"chunk"`
 }
 
-// last returns the last usage chunk and its time. The last one is final.
+// last returns the last usage chunk and its time. The last one is final. A usage
+// chunk without its counters gives an empty usage, not nil.
 func (s streamUsage) last() (*tokenUsage, int64) {
 	for i := len(s) - 1; i >= 0; i-- {
-		if c := s[i].Chunk; c.Type == "usage" && c.Usage != nil {
+		if c := s[i].Chunk; c.Type == "usage" {
+			if c.Usage == nil {
+				c.Usage = &tokenUsage{}
+			}
 			return c.Usage, s[i].Time
 		}
 	}
@@ -631,7 +641,8 @@ func (r *result) add(ev model.UsageEvent, hdr header, seq *int64) {
 // endSeed handles the end of a fork's copied prefix: every record before it
 // belongs to the parent. The parent's file has the same message ids, but the
 // file that is read first gives the stored row its session, so the copies must
-// name the parent. Their context comes from the parent's own header.
+// name the parent. Their context comes from the parent's own header. It also runs
+// at the end of a fork that has no marker.
 func (r *result) endSeed(hdr header, calls []pendingCall) {
 	r.seedEnded = true
 	r.contexts = nil
@@ -808,7 +819,11 @@ func readTranscript(ctx context.Context, path string, mtime time.Time) (result, 
 	}
 
 	if hdr.IsSeeded && !res.seedEnded {
-		res.contexts = nil // the end of the copied prefix was not read
+		// DSH writes the marker before the first record of the child, so without
+		// it every record is a copy. If the marker is there but damaged, own
+		// records can follow. They then name the parent too, but their usage
+		// keys do not hold the session, so each call still counts one time.
+		res.endSeed(hdr, calls)
 	}
 	res.activity = resolveCalls(calls, anchors, hdr, path)
 	return res, nil
@@ -905,7 +920,7 @@ func decodeRecord(raw []byte, mtime time.Time, hdr header, path string, res *res
 			if usage, _ := d.Stream.last(); usage != nil {
 				expectedUsage = true
 			}
-			if (expectedUsage && d.Usage == nil) || (d.Usage != nil && (d.Usage.InputTokens == nil || d.Usage.OutputTokens == nil)) {
+			if (expectedUsage && d.Usage == nil) || (d.Usage != nil && !d.Usage.reported()) {
 				res.badAssistant(env, anchors, "collapsed assistant message missing reported input/output usage")
 				return true
 			}
@@ -955,11 +970,21 @@ func decodeRecord(raw []byte, mtime time.Time, hdr header, path string, res *res
 	case typeAttempt:
 		var d attemptData
 		if err := json.Unmarshal(env.Data, &d); err != nil {
+			res.badFormat("malformed assistant attempt data")
 			return false
 		}
 		usage, at := d.Stream.last()
-		if usage == nil || usage.allZero() {
+		if usage == nil {
 			return true // the provider reported nothing for this attempt
+		}
+		// The time is part of the key. Without it, attempts of two sessions could
+		// have the same key.
+		if !usage.reported() || at <= 0 {
+			res.badFormat("assistant attempt usage missing input, output or time")
+			return true
+		}
+		if usage.allZero() {
+			return true
 		}
 		ev := usageEvent(*usage, hdr, *curModel, *curProv, recordTime(env.Time, hdr, mtime), path)
 		// An attempt has no id. Its usage chunk keeps its time and counters in a
@@ -976,16 +1001,22 @@ func decodeRecord(raw []byte, mtime time.Time, hdr header, path string, res *res
 			return true
 		}
 		if err := json.Unmarshal(env.Data, &d); err != nil {
+			res.badFormat("malformed compaction summary data")
 			return false
 		}
-		if d.Usage == nil || d.Usage.allZero() {
+		if d.Usage == nil {
+			return true // DSH omits usage when the provider reported none
+		}
+		// A key made from the session and seq would count the copy in a fork again.
+		if strings.TrimSpace(d.CompactionID) == "" || !d.Usage.reported() {
+			res.badFormat("compaction summary usage missing compactionId, input or output")
+			return true
+		}
+		if d.Usage.allZero() {
 			return true
 		}
 		ev := usageEvent(*d.Usage, hdr, d.Model, d.Provider, recordTime(env.Time, hdr, mtime), path)
 		ev.DedupKey = model.ToolDSH + "|compaction|" + d.CompactionID
-		if d.CompactionID == "" {
-			ev.DedupKey = usageKey("", hdr.ID, derefSeq(env.Seq))
-		}
 		ev.Raw = marshalAudit(auditRecord{Seq: derefSeq(env.Seq), Time: env.Time, Provider: d.Provider, Model: d.Model, Usage: auditUsage(*d.Usage)})
 		res.add(ev, hdr, env.Seq)
 		return true

@@ -623,8 +623,8 @@
           "discriminator": "type=compaction/summary with data.usage",
           "required_anchors": [
             "type=compaction/summary",
-            "data.compactionId",
-            "data.usage"
+            "data.compactionId when usage is present",
+            "data.usage.inputTokens/outputTokens when usage is present"
           ],
           "evidence": {
             "nonzero_usage": true,
