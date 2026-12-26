@@ -20,19 +20,16 @@ package agy
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
-	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/geminishape"
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
@@ -92,20 +89,15 @@ func isTranscriptChunks(dir string) bool {
 		filepath.Base(filepath.Dir(logs)) == generatedDir
 }
 
-// collectTranscript reads one transcript. readByOld says that the checkpoint
-// comes from an adapter that found no usage in transcripts.
-func collectTranscript(ctx context.Context, src adapter.Source, conversation string, size, mtimeNS int64, state sourceState, readByOld bool) (adapter.Observation, error) {
+func collectTranscript(src adapter.Source, conversation string, size, mtimeNS int64) (adapter.Observation, error) {
 	tr, err := readTranscript(src.Path)
 	if err != nil {
 		// No checkpoint and no partial events: the next cycle reads it again.
 		return adapter.Observation{}, fmt.Errorf("agy: read %s: %w", src.Path, err)
 	}
-	if readByOld && len(tr.calls) > 0 {
-		state.Silent = storedFromStream(ctx, sourceRoots(src), conversation)
-	}
-	obs := adapter.Observation{Checkpoint: checkpoint(src, size, mtimeNS, state)}
-	if !state.Silent {
-		obs.Events = transcriptEvents(tr.calls, src.Path, conversation, time.Unix(0, mtimeNS).UTC())
+	obs := adapter.Observation{
+		Events:     transcriptEvents(tr.calls, src.Path, conversation, time.Unix(0, mtimeNS).UTC()),
+		Checkpoint: checkpoint(src, size, mtimeNS),
 	}
 	if tr.skipped > 0 {
 		return obs, fmt.Errorf("agy: skipped %d unparseable record(s) in %s", tr.skipped, src.Path)
@@ -254,38 +246,4 @@ func subtractTranscripts(s model.AggregateSnapshot, roots []string, lastStep int
 	s.ReasoningTokens = min(s.ReasoningTokens, s.OutputTokens)
 	s.TotalTokens = s.InputTokens + s.CacheReadTokens + s.OutputTokens
 	return s, s.TotalTokens > 0, nil
-}
-
-// storedFromStream reports whether an adapter that read streams only can have
-// stored a part of this conversation. That adapter refused each result with more
-// cache reads than input.
-func storedFromStream(ctx context.Context, roots []string, conversation string) bool {
-	found := false
-	for _, root := range roots {
-		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if ctx.Err() != nil || found {
-				return filepath.SkipAll
-			}
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				if path == filepath.Join(root, brainDir) {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !geminishape.HasUsageExt(path) || !adapter.WalkEntryIsFile(d, path) {
-				return nil
-			}
-			if stream, err := isStreamFile(path); err != nil || !stream {
-				return nil
-			}
-			if res, err := readStreamFile(path, time.Time{}); err == nil {
-				found = res.OldAccepted[conversation]
-			}
-			return nil
-		})
-	}
-	return found
 }

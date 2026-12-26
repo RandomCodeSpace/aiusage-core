@@ -70,10 +70,9 @@ func (h overlapHome) want(total int64, wantErrors int) {
 	}
 }
 
-// storedByOldRelease puts the state into the ledger that a release without
-// transcript support leaves: a checkpoint without State for each file, and the
-// snapshot of a stream with the cache reads taken out of the input.
-func (h overlapHome) storedByOldRelease(path string, snapshot *model.AggregateSnapshot) {
+// readByOldRelease puts the state into the ledger that a release without
+// transcript support leaves for a transcript: a checkpoint without State.
+func (h overlapHome) readByOldRelease(path string) {
 	h.t.Helper()
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -82,17 +81,7 @@ func (h overlapHome) storedByOldRelease(path string, snapshot *model.AggregateSn
 	db := h.open()
 	defer db.Close()
 	cp := &model.SourceCheckpoint{Tool: model.ToolAgy, SourcePath: path, Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano()}
-	if snapshot == nil {
-		_, err = db.ApplyEvents(h.t.Context(), nil, cp)
-	} else {
-		s := *snapshot
-		s.Tool, s.Key, s.SessionID, s.Model, s.Project, s.SourcePath = model.ToolAgy, "c", "c", "m", metaProject, path
-		_, err = db.ApplySnapshot(h.t.Context(), []model.UsageEvent{{
-			Tool: s.Tool, Model: s.Model, SessionID: s.SessionID, EventTime: time.Now(), Kind: model.KindUsage,
-			InputTokens: s.InputTokens, CacheReadTokens: s.CacheReadTokens, TotalTokens: s.TotalTokens, DedupKey: "agg|agy|c|1",
-		}}, s, cp)
-	}
-	if err != nil {
+	if _, err := db.ApplyEvents(h.t.Context(), nil, cp); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -191,33 +180,18 @@ func TestTranscriptPipeDoesNotBlockTheStream(t *testing.T) {
 // transcript that it could not read. The file never changes again.
 func TestUpgradeReadsFinishedTranscripts(t *testing.T) {
 	h := newOverlapHome(t)
-	h.storedByOldRelease(writeTranscript(t, h.root, "c", overlapCallA+overlapCallB), nil)
+	h.readByOldRelease(writeTranscript(t, h.root, "c", overlapCallA+overlapCallB))
 	h.want(35, 0)
 	h.want(35, 0)
 }
 
-// TestUpgradeKeepsAStoredStream: an older release stored the stream and passed
-// over the transcript. The stream keeps the conversation, and it gets the 5 cache
-// reads back that the older release left out of the total.
-func TestUpgradeKeepsAStoredStream(t *testing.T) {
+// TestUpgradeWithTheFirstCapture: the older release passed over the transcript,
+// and the user captures the conversation for the first time when it goes on.
+func TestUpgradeWithTheFirstCapture(t *testing.T) {
 	h := newOverlapHome(t)
-	h.storedByOldRelease(writeTranscript(t, h.root, "c", overlapCallA+overlapCallB), nil)
-	h.storedByOldRelease(writeFile(t, h.root, "capture.jsonl", overlapStream),
-		&model.AggregateSnapshot{InputTokens: 25, CacheReadTokens: 5, TotalTokens: 30})
+	h.readByOldRelease(writeTranscript(t, h.root, "c", overlapCallA))
+	writeTranscript(t, h.root, "c", overlapCallA+overlapCallB)
+	writeFile(t, h.root, "capture.jsonl", overlapStream)
 	h.want(35, 0)
-	writeTranscript(t, h.root, "c", overlapCallA+overlapCallB+"\n")
-	writeFile(t, h.root, "capture.jsonl", overlapStream+"\n")
 	h.want(35, 0)
-}
-
-// TestUpgradeCountsAStreamThatWasRefused: the older release refused a result with
-// more cache reads than input and stored nothing, so the transcript counts.
-func TestUpgradeCountsAStreamThatWasRefused(t *testing.T) {
-	h := newOverlapHome(t)
-	call := strings.Replace(overlapCallB, `"cache_read_tokens":5`, `"cache_read_tokens":50`, 1)
-	h.storedByOldRelease(writeTranscript(t, h.root, "c", call), nil)
-	writeFile(t, h.root, "capture.jsonl", `{"event":"init","conversation_id":"c","init":{"model":"m"}}
-{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","num_turns":1,"usage":{"input_tokens":20,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":50,"total_tokens":20}}}
-`)
-	h.want(70, 0)
 }
