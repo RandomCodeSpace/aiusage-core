@@ -34,7 +34,12 @@ type overlapHome struct {
 }
 
 func newOverlapHome(t *testing.T) overlapHome {
-	home := t.TempDir()
+	// Every release stores resolved paths. The temporary folder of a Mac is behind
+	// a symbolic link.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	return overlapHome{t: t, home: home, root: filepath.Join(home, ".gemini", "antigravity-cli")}
 }
 
