@@ -120,6 +120,10 @@ A pass commits many sources in one transaction, and so with one disk sync, when
 the store has the optional `ApplyBatches` method. `*store.Ledger` has it. A store
 without it gets one `ApplyBatch` call for each source, as before.
 
+A store that embeds `*store.Ledger` also gets its `ApplyBatches`. If such a store
+has its own `ApplyBatch`, for example to filter data, it needs its own
+`ApplyBatches` too. Otherwise the collector goes around the filter.
+
 - A group closes at 256 sources or 8,192 rows. One source is never divided, so
   one large source can exceed the row limit.
 - A savepoint isolates each source. A source that fails leaves no rows and no
