@@ -142,7 +142,7 @@ func TestDecodeIsAnAllowList(t *testing.T) {
 	}
 	for _, shape := range []any{
 		header{}, tokenUsage{}, messageSource{}, assistantData{},
-		toolCallData{}, requestCtxData{}, auditRecord{}, auditUsage{},
+		toolCallData{}, requestCtxData{}, attemptData{}, summaryData{}, auditRecord{}, auditUsage{},
 	} {
 		walkJSONNames(t, reflect.TypeOf(shape), func(name, where string) {
 			if forbidden[strings.ToLower(name)] {
