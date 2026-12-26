@@ -334,21 +334,79 @@
     {
       "tool": "hermes",
       "harness": "Hermes Agent",
-      "version": "0.21.2 (release 2026.9.11; commit 939e45c91d751fadd94dcd1b873ac3cb44846213)",
-      "captured_at": "2026-09-12T16:59:19.438183Z",
+      "version": "1.1.1 (release v1.1.1; commit 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec)",
+      "captured_at": "2026-12-26T18:48:51Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Install official MIT v2026.9.11 at its exact commit into a temporary Python 3.11.15 environment using the frozen core lockfile; leave global installations and project dependencies unchanged.",
-        "Run two bounded read-only file prompts using the existing local Ollama Cloud endpoint, explicit temporary HERMES_HOME/cwd/PWD and a resumed session; each process has a 55-second timeout plus at most five seconds cleanup.",
-        "After exit, freeze each committed SQLite state using the backup API with WAL included; preserve original session identity and selected-column values.",
-        "Load sanitized before/after SQL fixtures, compare exact snapshots, apply real cumulative growth through collector/store, repeat to zero insertions and recheck source hashes. See adapter/hermes/testdata/live-2026.9.11.provenance.md for exact setup, writer hashes and source links."
+        "Install the official NousResearch v1.1.1 GitHub commit archive with uv sync --frozen (core lockfile) into a temporary Python 3.14.11 environment with a temporary HOME. PyPI stops at 0.19.0.",
+        "Point provider custom at a counter-only proxy to Ollama Cloud. Run a one-shot file read, resume it on a terminal, then run one short prompt on a terminal in a new named profile so that title generation runs.",
+        "Freeze the default database (after turn 1 and turn 2) and the profile database with the SQLite backup API, WAL included.",
+        "Load the sanitized SQL fixtures and compare the adapter cells with the server counters. Replay through the collector: first, unchanged, profile added, growth, unchanged, cloned rows. See adapter/hermes/testdata/live-1.1.1.provenance.md."
       ],
-      "sanitization": "Exact sessions schema and original selected values are preserved, including primary ID and REAL timestamps. Six content-bearing fields are replaced with planted labels; unrelated tables are excluded. All ten selected columns match original backups. Source/fixture/selected-value hashes and exact writer subset reasoning proof plus a constructed edge are recorded in adapter/hermes/testdata/live-2026.9.11.provenance.md.",
+      "sanitization": "Captured CREATE TABLE statements and all rows of sessions and session_model_usage. Content, path, URL and identity columns are placeholders. Ids, models, timestamps and counters are original and the adapter columns match the backups. Other tables are excluded. See adapter/hermes/testdata/live-1.1.1.provenance.md. Live reasoning is zero in every capture, because Ollama reports no reasoning count. The reasoning flag rests on the real Hermes 1.1.1 writer with stub server counters (not live values): adapter/hermes/testdata/writer-1.1.1-reasoning.sql, checked by TestWriter111ReasoningInsideOutput (output 500, reasoning 120 inside output, total 1500).",
       "surfaces": [
         {
           "name": "session SQLite database",
+          "origin": "live",
+          "fixture": "adapter/hermes/testdata/live-1.1.1-after.sql",
+          "package": "./adapter/hermes",
+          "oracle": "TestLive111ProfilesAndAuxiliaryUsage",
+          "discriminator": "cumulative sessions row that grows in place on resume",
+          "required_anchors": [
+            "sessions",
+            "id",
+            "model",
+            "billing_provider",
+            "started_at",
+            "ended_at",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "reasoning_tokens"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": true
+          }
+        },
+        {
+          "name": "profile database with auxiliary usage",
+          "origin": "live",
+          "fixture": "adapter/hermes/testdata/live-1.1.1-profile.sql",
+          "package": "./adapter/hermes",
+          "oracle": "TestLive111ProfilesAndAuxiliaryUsage",
+          "discriminator": "profiles/<name>/state.db; session_model_usage row with a non-empty task that is not in the session counters",
+          "required_anchors": [
+            "session_model_usage",
+            "session_id",
+            "task",
+            "model",
+            "billing_provider",
+            "last_seen",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "reasoning_tokens"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "session SQLite database (written by 0.21.2, release 2026.9.11)",
           "origin": "live",
           "fixture": "adapter/hermes/testdata/live-2026.9.11-after.sql",
           "package": "./adapter/hermes",
@@ -373,14 +431,15 @@
             "joined_activity": false,
             "unattributed_activity": false,
             "turn_context": false,
-            "reasoning": true
+            "reasoning": false
           }
         }
       ],
       "traps": [
         {
           "name": "split-identity",
-          "not_applicable": "Hermes exposes one cumulative counter row per session identity."
+          "package": "./adapter/hermes",
+          "test": "TestSessionCopiesCountOnce"
         },
         {
           "name": "cumulative-vs-event",
@@ -389,7 +448,7 @@
         },
         {
           "name": "assigned-not-accumulated",
-          "not_applicable": "The supported sessions columns are declared cumulative counters, not last-call assignments."
+          "not_applicable": "The sessions and session_model_usage columns are cumulative counters, not last-call assignments."
         }
       ],
       "gaps": []
