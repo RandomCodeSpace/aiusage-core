@@ -224,3 +224,205 @@ func TestWriter2610ReasoningIsInsideOutput(t *testing.T) {
 		t.Fatalf("declared reasoning = %v", got)
 	}
 }
+
+// 1.x can start a new daily file at the old path after 2.x moved the ledger. The
+// saved offset of the moved file is then a record boundary of the new file, so
+// only the consumed bytes show the difference. The adapter before this change
+// lost the first new request (4833 tokens) without an error.
+func TestNewLedgerAtMovedPathIsReadFromZero(t *testing.T) {
+	body, err := os.ReadFile("testdata/live-1.39.11-to-2.61.0.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := string(body[:1282]) // three requests of 1.39.11
+	firstLine, _, _ := strings.Cut(fresh, "\n")
+	// The old file has one request with the same counters and the same length.
+	old := strings.Replace(firstLine, "18:46", "18:45", 1) + "\n"
+	shorter := strings.Replace(old, "ollama/", "o/", 1)
+
+	for _, tc := range []struct {
+		name, old string
+		legacy    bool // the checkpoint of an adapter that stored no State
+	}{
+		{name: "offset is a record boundary", old: old},
+		{name: "offset is inside a record", old: shorter},
+		{name: "checkpoint without state", old: old, legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(StateHomeEnv, "")
+			home := filepath.Join(t.TempDir(), "home")
+			t.Setenv(HomeEnv, home)
+			path := filepath.Join(home, statsDirName, "2026-12-26.jsonl")
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ledger, err := store.Open(filepath.Join(t.TempDir(), "ledger.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ledger.Close()
+			ctx := context.Background()
+			pass := func(sources, rows int) {
+				t.Helper()
+				srcs, err := New().Discover(ctx, adapter.DiscoverConfig{})
+				if err != nil || len(srcs) != sources {
+					t.Fatalf("sources = %d, %v; want %d", len(srcs), err, sources)
+				}
+				got := 0
+				for _, src := range srcs {
+					cp, err := ledger.Checkpoint(ctx, src.Tool, src.Path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if cp != nil && tc.legacy {
+						cp.State = ""
+					}
+					obs, err := Adapter{}.CollectIncremental(ctx, src, cp)
+					if err != nil {
+						t.Fatal(err)
+					}
+					n, err := ledger.ApplyEvents(ctx, obs.Events, obs.Checkpoint)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got += n
+				}
+				if got != rows {
+					t.Fatalf("new rows = %d, want %d", got, rows)
+				}
+			}
+			write(path, tc.old)
+			pass(1, 1)
+			moved := filepath.Join(t.TempDir(), "moved")
+			write(filepath.Join(moved, statsDirName, "2026-12-26.jsonl"), tc.old)
+			write(filepath.Join(home, configFileName), "[storage]\nstate = \""+moved+"\"\n")
+			write(path, fresh)
+			pass(2, 3)
+			pass(2, 0)
+			// The request with equal counters keeps its own row.
+			if rows, err := ledger.ListEvents(ctx, store.Filter{}); err != nil || len(rows) != 4 {
+				t.Fatalf("stored = %d, %v; want 4", len(rows), err)
+			}
+		})
+	}
+}
+
+// A checkpoint of an older adapter could already stand behind lost records, so
+// it gives one full read, also when the file did not change since.
+func TestCheckpointWithoutStateGivesOneFullRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "2026-12-26.jsonl")
+	body, err := os.ReadFile("testdata/live-2.61.0.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := adapter.Source{Tool: model.ToolReasonix, Path: path}
+	first, err := New().Collect(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := *first.Checkpoint
+	old.State = ""
+	again, err := Adapter{}.CollectIncremental(context.Background(), src, &old)
+	if err != nil || len(again.Events) != 3 || again.Checkpoint == nil || *again.Checkpoint != *first.Checkpoint {
+		t.Fatalf("old checkpoint = %d events, %+v, %v", len(again.Events), again.Checkpoint, err)
+	}
+	idle, err := Adapter{}.CollectIncremental(context.Background(), src, again.Checkpoint)
+	if err != nil || len(idle.Events) != 0 || idle.Checkpoint != nil {
+		t.Fatalf("idle = %+v, %v", idle, err)
+	}
+}
+
+// Only the parts near the start and the offset are hashed. A change in either
+// part must be visible when the consumed part is longer than both.
+func TestConsumedStateCoversStartAndEnd(t *testing.T) {
+	body := strings.Repeat("0123456789abcde\n", 1024) // 16 KiB
+	state := func(b string, offset int64) string {
+		t.Helper()
+		got, err := consumedState(strings.NewReader(b), offset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	want := state(body, int64(len(body)))
+	if state(body+"more", int64(len(body))) != want {
+		t.Error("growth changed the state")
+	}
+	for name, changed := range map[string]string{"start": "x" + body[1:], "end": body[:len(body)-2] + "x\n"} {
+		if state(changed, int64(len(body))) == want {
+			t.Errorf("a change at the %s is not visible", name)
+		}
+	}
+	if _, err := consumedState(strings.NewReader("short"), 6); err == nil {
+		t.Error("a truncated file gave a state")
+	}
+}
+
+// These are the forms that Reasonix can read. Its decoder is BurntSushi/toml.
+func TestStorageStateReadsTOMLForms(t *testing.T) {
+	for _, tc := range []struct{ name, text, want string }{
+		{"dotted key", "storage.state = '/d'\n", "/d"},
+		{"quoted dotted key", "storage . \"state\" = '/d'", "/d"},
+		{"quoted table", "[ \"storage\" ]\nstate='/d'\n", "/d"},
+		{"table name in another case", "[Storage]\nstate='/d'\n", "/d"},
+		{"inline table", "storage = { cache = '/c', state = \"/d\" } # note\n", "/d"},
+		{"line longer than a scanner buffer", "#" + strings.Repeat("x", 65536) + "\n[storage]\nstate='/d'\n", "/d"},
+		{"line ends and byte order mark", "\ufeff[storage]\r\nstate = \"/d\"\r\n", "/d"},
+		{"escapes", `storage.state = "/a\u0062\\c\"d"`, `/ab\c"d`},
+		{"multi-line value", "storage.state = \"\"\"\n/a\\\n   b\"\"\"\n", "/ab"},
+		{"after other values", "a = [1, [2, ']'], {b = 1}, # ]\n \"[storage]\"]\nt = 07:32:00\nq = \"\"\"x\"\"\"\"\"\n[storage]\nstate='/d'\n", "/d"},
+		{"text in a basic string", "note = \"\"\"\n[storage]\nstate='/d'\n\"\"\"\n", ""},
+		{"text in a literal string", "note = '''\n[storage]\nstate='/d'\n'''\n", ""},
+		{"text in a comment", "# [storage]\nstate='/d'\n", ""},
+		{"other table", "[storage.x]\nstate='/d'\n[a.storage]\nstate='/d'\n", ""},
+		{"not a string", "[storage]\nstate = 3\n", ""},
+		{"damaged later", "[storage]\nstate='/d'\nother = \"open\n", ""},
+		{"endless nesting", "a = " + strings.Repeat("[", 1<<16), ""},
+	} {
+		if got := storageState(tc.text); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Reasonix expands only ${NAME} and ${NAME:-default} in config.toml.
+func TestConfiguredStateDirExpandsLikeTheWriter(t *testing.T) {
+	user := t.TempDir()
+	t.Setenv(StateHomeEnv, "")
+	t.Setenv(HomeEnv, "")
+	t.Setenv("STUDIO", "other")
+	t.Setenv("EMPTY", "")
+	config := filepath.Join(user, defaultHomeDir, configFileName)
+	if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for state, want := range map[string]string{
+		"/d/$STUDIO":             "/d/$STUDIO",
+		"/d/${STUDIO}":           "/d/other",
+		"/d/${EMPTY:-x}":         "/d/x",
+		"/d/${EMPTY:-$STUDIO}":   "/d/$STUDIO",
+		"/d/${EMPTY}y":           "/d/y",
+		"/d/${not-a-name}":       "/d/${not-a-name}",
+		"~/${STUDIO}":            filepath.Join(user, "other"),
+		"${EMPTY}relative/to/it": "",
+	} {
+		if err := os.WriteFile(config, []byte("[storage]\nstate = '"+state+"'\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if want != "" {
+			want = filepath.Join(want, statsDirName)
+		}
+		if got := configuredStatsDir(adapter.DiscoverConfig{Home: user}); got != want {
+			t.Errorf("%s: %q, want %q", state, got, want)
+		}
+	}
+}

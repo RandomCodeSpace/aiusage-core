@@ -61,6 +61,11 @@
 // on every pass. The checkpoint is trusted only on pure growth; a shrink or a
 // same-size rewrite re-reads from zero.
 //
+// Growth alone does not prove that. After a move of the state directory, 1.x can
+// start a new daily file at the old path, and that file can be larger than the
+// one that was read. The checkpoint therefore holds a hash of the consumed
+// bytes near the start and the offset. If it differs, the file is read from zero.
+//
 // # Cost: the captured rows are unpriced
 //
 // The captured Ollama rows carry cost_complete=false and
@@ -94,7 +99,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -118,10 +122,6 @@ const statsDirName = "stats"
 
 // defaultHomeDir is the state root when neither environment variable names one.
 const defaultHomeDir = ".reasonix"
-
-// configFileName is the global configuration in the Reasonix home. Only its
-// [storage] state key is read, because it can move the ledger.
-const configFileName = "config.toml"
 
 // maxExpandDepth bounds ${VAR:-${VAR:-...}} recursion. A cyclic or absurdly
 // nested value stops expanding rather than spinning; what is left is treated as
@@ -219,59 +219,6 @@ func stateRoot(cfg adapter.DiscoverConfig) string {
 		return ""
 	}
 	return filepath.Join(cfg.Home, defaultHomeDir)
-}
-
-// configuredStatsDir returns the stats directory that [storage] state names in
-// the config.toml of the Reasonix home, or "" when it names none. Reasonix 2.x
-// moves its ledger there. An override and REASONIX_STATE_HOME both outrank it.
-func configuredStatsDir(cfg adapter.DiscoverConfig) string {
-	if strings.TrimSpace(cfg.Overrides[model.ToolReasonix]) != "" || strings.TrimSpace(os.Getenv(StateHomeEnv)) != "" {
-		return ""
-	}
-	home := stateRoot(cfg)
-	if home == "" {
-		return ""
-	}
-	f, err := os.Open(filepath.Join(home, configFileName)) // read-only
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	dir := expandTilde(strings.TrimSpace(expandVars(storageState(f), 0)), cfg.Home)
-	if !filepath.IsAbs(dir) {
-		return "" // the writer resolves it against its own unknown directory
-	}
-	return filepath.Join(dir, statsDirName)
-}
-
-// storageState reads the one-line string state of the [storage] table, which is
-// the form that Reasonix writes. No other key becomes a value.
-func storageState(r io.Reader) string {
-	inStorage := false
-	for sc := bufio.NewScanner(r); sc.Scan(); {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "[") {
-			name, _, _ := strings.Cut(line[1:], "]")
-			inStorage = strings.TrimSpace(name) == "storage"
-			continue
-		}
-		key, value, ok := strings.Cut(line, "=")
-		if !inStorage || !ok || strings.Trim(key, " \t\"'") != "state" {
-			continue
-		}
-		value = strings.TrimSpace(value)
-		if strings.HasPrefix(value, "'") {
-			value, _, _ = strings.Cut(value[1:], "'")
-			return value
-		}
-		quoted, err := strconv.QuotedPrefix(value)
-		if err != nil {
-			return ""
-		}
-		value, _ = strconv.Unquote(quoted)
-		return value
-	}
-	return ""
 }
 
 // resolveRoot runs the three steps in order on one candidate value.
@@ -474,14 +421,20 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 
 	var start int64
 	if cp != nil {
-		if cp.Size == size && cp.MTimeNS == mtimeNS {
+		// An older adapter stored no State. It could have skipped records of a
+		// replaced file, so its checkpoint gives one full read.
+		if cp.Size == size && cp.MTimeNS == mtimeNS && cp.State != "" {
 			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 		}
-		if size > cp.Size && cp.Offset >= 0 && cp.Offset <= size {
-			start = cp.Offset
+		if size > cp.Size && cp.Offset > 0 && cp.Offset <= size && cp.State != "" {
+			state, err := consumedState(f, cp.Offset)
+			if err != nil {
+				return adapter.Observation{}, fmt.Errorf("reasonix: read %s: %w", src.Path, err)
+			}
+			if state == cp.State {
+				start = cp.Offset
+			}
 		}
-	}
-	if start > 0 {
 		if _, err := f.Seek(start, io.SeekStart); err != nil {
 			return adapter.Observation{}, fmt.Errorf("reasonix: seek %s: %w", src.Path, err)
 		}
@@ -539,11 +492,15 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 	if err := ctx.Err(); err != nil {
 		return adapter.Observation{Events: events}, err
 	}
+	state, err := consumedState(f, consumed)
+	if err != nil {
+		return adapter.Observation{Events: events}, fmt.Errorf("reasonix: read %s: %w", src.Path, err)
+	}
 	obs := adapter.Observation{
 		Events: events,
 		Checkpoint: &model.SourceCheckpoint{
 			Tool: model.ToolReasonix, SourcePath: src.Path,
-			Size: size, MTimeNS: mtimeNS, Offset: consumed,
+			Size: size, MTimeNS: mtimeNS, Offset: consumed, State: state,
 		},
 	}
 	if schemaErr != nil {
@@ -557,6 +514,26 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		return obs, fmt.Errorf("reasonix: skipped %d unparseable record(s) in %s", skipped, src.Path)
 	}
 	return obs, nil
+}
+
+// maxStateBytes bounds each of the two parts that consumedState hashes. It holds
+// about ten records, and each record has a nanosecond timestamp.
+const maxStateBytes = 4096
+
+// consumedState identifies the first offset bytes of a ledger for the checkpoint:
+// a hash of their first and last part. It moves the read position of f.
+func consumedState(f io.ReadSeeker, offset int64) (string, error) {
+	sum := sha256.New()
+	size := min(offset, maxStateBytes)
+	for _, from := range []int64{0, offset - size} {
+		if _, err := f.Seek(from, io.SeekStart); err != nil {
+			return "", err
+		}
+		if _, err := io.CopyN(sum, f, size); err != nil {
+			return "", err
+		}
+	}
+	return `{"consumed":"` + hex.EncodeToString(sum.Sum(nil)[:16]) + `"}`, nil
 }
 
 // statsRecord is the ALLOW-LIST of stats fields this adapter reads. Everything
