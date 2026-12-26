@@ -58,7 +58,7 @@ jobs:
           done
       - name: Preserve released public API
         if: matrix.target == 'linux-amd64'
-        run: bash scripts/check-api.sh v0.1.3 v0.1.4
+        run: bash scripts/check-api.sh v0.1.4 v0.1.5
 
   race:
     name: Race detector / linux-amd64
