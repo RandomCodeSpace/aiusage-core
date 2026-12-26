@@ -6,6 +6,9 @@
 //
 //	${REASONIX_STATE_HOME:-${REASONIX_HOME:-~/.reasonix}}/stats/YYYY-MM-DD.jsonl
 //
+// Reasonix 2.x can also move its state with [storage] state in config.toml. Both
+// directories are read then, because 1.x ignores that key and shares the home.
+//
 // One append-only JSONL file per writer-local day, one record per completed
 // request. The session transcripts under <root>/projects/**/sessions/ are
 // deliberately NOT read: they carry prompts, reasoning and tool arguments, and
@@ -72,7 +75,7 @@
 //
 // The record shape is content-free by construction — no prompt, no result, no
 // tool input, no cwd, not even a session id — and the decode is an ALLOW-LIST
-// of the seventeen fields below, so a content field added upstream contributes
+// of the eighteen fields below, so a content field added upstream contributes
 // nothing until this package is taught about it on purpose. Every string field
 // read here is an enum or an identifier: a model ref, a surface name ("cli"),
 // a status ("unavailable"), a reason ("no_price"). privacy.no_raw is satisfied
@@ -91,6 +94,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -114,6 +118,10 @@ const statsDirName = "stats"
 
 // defaultHomeDir is the state root when neither environment variable names one.
 const defaultHomeDir = ".reasonix"
+
+// configFileName is the global configuration in the Reasonix home. Only its
+// [storage] state key is read, because it can move the ledger.
+const configFileName = "config.toml"
 
 // maxExpandDepth bounds ${VAR:-${VAR:-...}} recursion. A cyclic or absurdly
 // nested value stops expanding rather than spinning; what is left is treated as
@@ -165,7 +173,8 @@ func (Adapter) Capabilities() model.ToolCapability {
 
 // StatsDir resolves the stats directory for one discovery config, applying the
 // full three-step root resolution. Exported for the CLI's `sources`/`doctor`
-// surfaces, which report where an adapter is looking without collecting.
+// surfaces, which report where an adapter is looking without collecting. It does
+// not follow [storage] state in config.toml; Discover reads that directory too.
 func StatsDir(cfg adapter.DiscoverConfig) string {
 	root := stateRoot(cfg)
 	if root == "" {
@@ -210,6 +219,59 @@ func stateRoot(cfg adapter.DiscoverConfig) string {
 		return ""
 	}
 	return filepath.Join(cfg.Home, defaultHomeDir)
+}
+
+// configuredStatsDir returns the stats directory that [storage] state names in
+// the config.toml of the Reasonix home, or "" when it names none. Reasonix 2.x
+// moves its ledger there. An override and REASONIX_STATE_HOME both outrank it.
+func configuredStatsDir(cfg adapter.DiscoverConfig) string {
+	if strings.TrimSpace(cfg.Overrides[model.ToolReasonix]) != "" || strings.TrimSpace(os.Getenv(StateHomeEnv)) != "" {
+		return ""
+	}
+	home := stateRoot(cfg)
+	if home == "" {
+		return ""
+	}
+	f, err := os.Open(filepath.Join(home, configFileName)) // read-only
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	dir := expandTilde(strings.TrimSpace(expandVars(storageState(f), 0)), cfg.Home)
+	if !filepath.IsAbs(dir) {
+		return "" // the writer resolves it against its own unknown directory
+	}
+	return filepath.Join(dir, statsDirName)
+}
+
+// storageState reads the one-line string state of the [storage] table, which is
+// the form that Reasonix writes. No other key becomes a value.
+func storageState(r io.Reader) string {
+	inStorage := false
+	for sc := bufio.NewScanner(r); sc.Scan(); {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "[") {
+			name, _, _ := strings.Cut(line[1:], "]")
+			inStorage = strings.TrimSpace(name) == "storage"
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !inStorage || !ok || strings.Trim(key, " \t\"'") != "state" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if strings.HasPrefix(value, "'") {
+			value, _, _ = strings.Cut(value[1:], "'")
+			return value
+		}
+		quoted, err := strconv.QuotedPrefix(value)
+		if err != nil {
+			return ""
+		}
+		value, _ = strconv.Unquote(quoted)
+		return value
+	}
+	return ""
 }
 
 // resolveRoot runs the three steps in order on one candidate value.
@@ -346,35 +408,42 @@ func expandTilde(v, home string) string {
 // hashes of a record's own bytes, so a re-pointed root cannot mint a new
 // identity for a line already stored.
 func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
-	dir := StatsDir(cfg)
-	if dir == "" || !adapter.IsDir(dir) {
-		return nil, nil
-	}
-	entries, err := os.ReadDir(dir) // sorted by name: stable source order
-	if err != nil {
-		return nil, fmt.Errorf("reasonix: read %s: %w", dir, err)
+	dirs := []string{StatsDir(cfg)}
+	if moved := configuredStatsDir(cfg); moved != dirs[0] {
+		dirs = append(dirs, moved)
 	}
 	var srcs []adapter.Source
-	for _, d := range entries {
-		if ctx.Err() != nil {
-			return srcs, ctx.Err()
-		}
-		if !strings.HasSuffix(d.Name(), ".jsonl") {
+	var errs error
+	for _, dir := range dirs {
+		if dir == "" || !adapter.IsDir(dir) {
 			continue
 		}
-		path := filepath.Join(dir, d.Name())
-		if !adapter.WalkEntryIsFile(d, path) {
+		entries, err := os.ReadDir(dir) // sorted by name: stable source order
+		if err != nil {
+			errs = errors.Join(errs, fmt.Errorf("reasonix: read %s: %w", dir, err))
 			continue
 		}
-		srcs = append(srcs, adapter.Source{
-			Tool:  model.ToolReasonix,
-			Class: model.EventLevel,
-			Path:  path,
-			Label: "Reasonix usage: " + path,
-			Meta:  map[string]string{"root": dir, "day": adapter.FileStem(path)},
-		})
+		for _, d := range entries {
+			if ctx.Err() != nil {
+				return srcs, ctx.Err()
+			}
+			if !strings.HasSuffix(d.Name(), ".jsonl") {
+				continue
+			}
+			path := filepath.Join(dir, d.Name())
+			if !adapter.WalkEntryIsFile(d, path) {
+				continue
+			}
+			srcs = append(srcs, adapter.Source{
+				Tool:  model.ToolReasonix,
+				Class: model.EventLevel,
+				Path:  path,
+				Label: "Reasonix usage: " + path,
+				Meta:  map[string]string{"root": dir, "day": adapter.FileStem(path)},
+			})
+		}
 	}
-	return srcs, nil
+	return srcs, errs
 }
 
 // Collect reads one daily ledger in full.
@@ -511,12 +580,13 @@ type statsRecord struct {
 	Model  string `json:"model,omitempty"`  // "<provider>/<model>" ref
 	Source string `json:"source,omitempty"` // surface that spent it: cli, web, acp, ...
 
-	Prompt     int64 `json:"prompt"`               // total input, cache_hit included
-	Completion int64 `json:"completion"`           // total output
-	Reasoning  int64 `json:"reasoning,omitempty"`  // subset of completion
-	CacheHit   int64 `json:"cache_hit,omitempty"`  // cached portion of prompt
-	CacheMiss  int64 `json:"cache_miss,omitempty"` // uncached portion of prompt
-	Total      int64 `json:"total"`                // provider-authoritative total
+	Prompt     int64 `json:"prompt"`                // total input, cache_hit included
+	Completion int64 `json:"completion"`            // total output
+	Reasoning  int64 `json:"reasoning,omitempty"`   // subset of completion
+	CacheHit   int64 `json:"cache_hit,omitempty"`   // cached portion of prompt
+	CacheMiss  int64 `json:"cache_miss,omitempty"`  // uncached portion of prompt
+	CacheWrite int64 `json:"cache_write,omitempty"` // subset of cache_miss written to the cache; since 2.52.0
+	Total      int64 `json:"total"`                 // provider-authoritative total
 	Requests   int64 `json:"requests,omitempty"`
 	Turns      int64 `json:"turns,omitempty"`
 
@@ -568,7 +638,11 @@ func parseRecord(line []byte, mtime time.Time, path string) (model.UsageEvent, b
 	// so deriving keeps the stored components summing to the authoritative
 	// total even on the day the two disagree. cache_miss stays in the audit
 	// payload as the source's own claim.
-	input := prompt - cacheHit
+	//
+	// cache_write is a subset of cache_miss, so it leaves the input column. A
+	// record of a version before 2.52.0 does not have it.
+	cacheWrite := min(adapter.NonNeg(rec.CacheWrite), prompt-cacheHit)
+	input := prompt - cacheHit - cacheWrite
 
 	total := adapter.NonNeg(rec.Total)
 	if total == 0 {
@@ -582,7 +656,7 @@ func parseRecord(line []byte, mtime time.Time, path string) (model.UsageEvent, b
 		if err := json.Unmarshal(line, &fields); err != nil {
 			return model.UsageEvent{}, false, fmt.Errorf("%w: expected stats object", adapter.ErrSourceFormat)
 		}
-		for _, name := range []string{"ts", "model", "source", "prompt", "completion", "reasoning", "cache_hit", "cache_miss", "total", "requests", "turn", "turns", "usage_source", "cost_complete", "cost_estimated", "display_complete", "display_status", "incomplete_reason"} {
+		for _, name := range []string{"ts", "model", "source", "prompt", "completion", "reasoning", "cache_hit", "cache_miss", "cache_write", "total", "requests", "turn", "turns", "usage_source", "cost_complete", "cost_estimated", "display_complete", "display_status", "incomplete_reason"} {
 			if _, present := fields[name]; present {
 				return model.UsageEvent{}, false, nil
 			}
@@ -602,7 +676,7 @@ func parseRecord(line []byte, mtime time.Time, path string) (model.UsageEvent, b
 		EventTime:           eventTime(rec.TS, mtime),
 		InputTokens:         input,
 		OutputTokens:        completion,
-		CacheCreationTokens: 0, // reasonix reports hit/miss only; no explicit write
+		CacheCreationTokens: cacheWrite,
 		CacheReadTokens:     cacheHit,
 		ReasoningTokens:     reasoning,
 		TotalTokens:         total,
