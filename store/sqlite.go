@@ -414,8 +414,7 @@ func (l *Ledger) ApplyBatch(ctx context.Context, b ObservationBatch) (Applied, e
 }
 
 func (l *Ledger) applyBatch(ctx context.Context, b ObservationBatch, reconcileClaude bool) (Applied, error) {
-	events, activity, ctxs, cp := b.Events, b.Activity, b.TurnContexts, b.Checkpoint
-	if len(events) == 0 && len(activity) == 0 && len(ctxs) == 0 && len(b.CodeChanges) == 0 && cp == nil {
+	if len(b.Events) == 0 && len(b.Activity) == 0 && len(b.TurnContexts) == 0 && len(b.CodeChanges) == 0 && b.Checkpoint == nil {
 		return Applied{}, nil
 	}
 	tx, err := l.db.BeginTx(ctx, nil)
@@ -433,43 +432,99 @@ func (l *Ledger) applyBatch(ctx context.Context, b ObservationBatch, reconcileCl
 		}
 	}
 
+	out, skipErr, err := applyBatchTx(ctx, tx, b, reconcileClaude)
+	if err != nil {
+		return Applied{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Applied{}, fmt.Errorf("store: commit: %w", err)
+	}
+	return out, skipErr
+}
+
+// BatchResult is the outcome of one batch of ApplyBatches. Err has the same
+// meaning as the error of ApplyBatch for that batch alone.
+type BatchResult struct {
+	Applied Applied
+	Err     error
+}
+
+// ApplyBatches applies each batch with the semantics of ApplyBatch, but commits
+// all of them in one transaction, and so with one disk sync. A savepoint
+// isolates each batch: a batch that fails leaves no rows and no checkpoint, and
+// the others still commit. A non-nil error means that nothing was committed.
+// After a crash before the commit, the sources are read again, because no
+// checkpoint moved without its rows.
+func (l *Ledger) ApplyBatches(ctx context.Context, batches []ObservationBatch) ([]BatchResult, error) {
+	if len(batches) == 0 {
+		return nil, nil
+	}
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: begin tx: %w", err)
+	}
+	defer tx.Rollback()
+	out := make([]BatchResult, len(batches))
+	for i, b := range batches {
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT batch`); err != nil {
+			return nil, fmt.Errorf("store: open savepoint: %w", err)
+		}
+		applied, skipErr, err := applyBatchTx(ctx, tx, b, false)
+		if err != nil {
+			if _, rerr := tx.ExecContext(ctx, `ROLLBACK TO batch`); rerr != nil {
+				return nil, errors.Join(err, fmt.Errorf("store: roll back savepoint: %w", rerr))
+			}
+			applied, skipErr = Applied{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `RELEASE batch`); err != nil {
+			return nil, fmt.Errorf("store: release savepoint: %w", err)
+		}
+		out[i] = BatchResult{Applied: applied, Err: skipErr}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: commit: %w", err)
+	}
+	return out, nil
+}
+
+// applyBatchTx writes one batch. The first error reports rows that were skipped
+// while the rest is good to commit; the second one makes the batch invalid.
+func applyBatchTx(ctx context.Context, tx *sql.Tx, b ObservationBatch, reconcileClaude bool) (_ Applied, skipped, err error) {
+	events, activity, ctxs, cp := b.Events, b.Activity, b.TurnContexts, b.Checkpoint
 	var out Applied
 	inserted, skipErr, err := insertEventsTx(ctx, tx, events)
 	out.Events = inserted
 	if err != nil {
-		return Applied{}, err
+		return Applied{}, nil, err
 	}
 	if reconcileClaude {
 		if err := reconcileClaudeTx(ctx, tx, events); err != nil {
-			return Applied{}, err
+			return Applied{}, nil, err
 		}
 	}
 	actInserted, actSkipErr, err := insertActivityTx(ctx, tx, activity)
 	out.Activity = actInserted
 	if err != nil {
-		return Applied{}, err
+		return Applied{}, nil, err
 	}
 	ctxInserted, ctxSkipErr, err := insertTurnContextsTx(ctx, tx, ctxs)
 	out.TurnContexts = ctxInserted
 	if err != nil {
-		return Applied{}, err
+		return Applied{}, nil, err
 	}
 	out.CodeChanges, err = upsertCodeChangesTx(ctx, tx, b.CodeChanges)
 	if err != nil {
-		return Applied{}, err
+		return Applied{}, nil, err
 	}
 	if cp != nil {
 		if err := upsertCheckpoint(ctx, tx, *cp); err != nil {
-			return Applied{}, err
+			return Applied{}, nil, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return Applied{}, fmt.Errorf("store: commit: %w", err)
 	}
 	// Join preserves each table's committed skip report. errors.As finds the
 	// first matching report; callers wanting every report traverse the joined
 	// children. The message includes usage, activity, then turn context skips.
-	return out, errors.Join(skipErr, actSkipErr, ctxSkipErr)
+	return out, errors.Join(skipErr, actSkipErr, ctxSkipErr), nil
 }
 
 // Checkpoint returns the stored incremental state for (tool, sourcePath), or

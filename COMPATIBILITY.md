@@ -114,6 +114,31 @@ committed snapshots, and `SQLITE_BUSY` remains possible under the documented
 timeout. Stop collection before migration or restore, and keep backups outside
 the live database bundle. The caller owns retention and recovery policy.
 
+## Group commits
+
+A pass commits many sources in one transaction, and so with one disk sync, when
+the store has the optional `ApplyBatches` method. `*store.Ledger` has it. A store
+without it gets one `ApplyBatch` call for each source, as before.
+
+- A group closes at 256 sources or 8,192 rows. One source is never divided, so
+  one large source can exceed the row limit.
+- A savepoint isolates each source. A source that fails leaves no rows and no
+  checkpoint, `CycleStats.Errors` names it, and the next pass reads it again. The
+  other sources of the group commit.
+- Aggregate snapshots and Claude reconciliation keep their own transactions. The
+  open group commits before them.
+- After a cancellation, the sources that were read completely still commit. A
+  source that was being read is dropped and read again.
+- A crash before the commit loses the whole group: rows and checkpoints together.
+  The next pass reads these sources again. No row is lost that a checkpoint
+  covers, and no row counts twice.
+
+If a source file is deleted after the crash and before the next pass, the usage
+that was in the lost group cannot be recovered. This is accepted. The same loss
+was always possible for a file that is deleted before a pass reads it. A group
+makes the window larger: from one source to at most 256 sources of one pass.
+Usage that a commit already stored stays in the ledger.
+
 ## Accounting guarantees
 
 - Replaying the same event source deduplicates by stable usage identity.
