@@ -1,0 +1,3 @@
+{"createdAt":1798311651085,"cwd":"/workspace/project","delegationDepth":0,"id":"session-5f2df21f-9507-4375-8113-7bf09963ffed","isSeeded":false,"type":"session","version":4}
+{"data":{"model":"mock-model","provider":"ollama-local"},"seq":13,"time":1798311651151,"type":"request/context"}
+{"data":{"step":1,"stream":[{"chunk":{"type":"usage","usage":{"cacheReadTokens":600,"inputTokens":400,"outputTokens":11,"totalTokens":1011}},"time":1798311651261,"type":"chunk"}],"turn":1},"seq":16,"time":1798311651265,"type":"assistant/attempt"}

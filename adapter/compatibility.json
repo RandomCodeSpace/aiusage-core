@@ -554,20 +554,136 @@
     {
       "tool": "dsh",
       "harness": "DSH",
-      "version": "0.1.0-rc.6",
-      "captured_at": "2026-09-12T16:20:48.075124Z",
+      "version": "0.3.0-rc.5",
+      "captured_at": "2026-12-26T19:01:37.851Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Use the installed DSH headless profile with temporary DSH_HOME and session/index paths, read-only policy, telemetry disabled, existing local Ollama provider and a sample.txt file. Enable only the filesystem tool and request one read of that sample; enforce a 45-second process limit.",
-        "After the successful stopped writer, freeze the concatenated-zstd source and retain exact accounting and stable identities. Replay plain and compressed fixture forms through TestLiveRC6Replay, including actual prefix/delta and duplicate suppression.",
-        "Verify conditional collapsed-message required anchors and rejected-step ambiguity. TestRC6WriterReasoningSubset is a labeled constructed edge tied to the exact installed producer/persistence/token-meter chain in the provenance file."
+        "Install @deepseek-ai/dsh@0.3.0-rc.5 (dist-tag latest; every release is an rc) from npm into a temporary folder. Use an empty environment, a temporary HOME, a --patch file that points llm-pi-ai to the local Ollama and disables telemetry, and permission mode read-only. Run `dsh headless` with one read of a sample file, then continue with --session-id.",
+        "Also capture: sessions of 0.1.2-rc.1 (format 0) and 0.1.5-rc.3 (format 3) that 0.3.0-rc.5 continues, a sub-agent fork with copied parent history, and an automatic compaction. Settings are in adapter/dsh/testdata/live-0.3.0-rc.5.provenance.json.",
+        "Replay plain and compressed forms: first state, repeat, growth, repeat. Compare each call with the token log of a proxy in front of Ollama. TestWriter030RC5FailedAttemptCounts uses a file of the real writer, but a local stub sent its counters."
       ],
-      "sanitization": "Content removed and cwd replaced; original session/message/response/call IDs, counters, timestamps, ordering and sequence references retained. Source SHA256 a821f6c63eb4f8e1550a908a2a25177efb2b797c41809134c4d87fcc3509ccf3; fixture SHA256 a6c5b29a3e1b5de12bcf19c5a418c943d81657dcf5d4cca93da1afc8cb33cbe5. Exact CLI/plugin versions, writer chain/file hashes and reasoning proof are in adapter/dsh/testdata/live-0.1.0-rc.6.provenance.json. The live provider omits separate reasoning; the nonzero test is constructed.",
+      "sanitization": "Whitelist of record types and fields. Content, call arguments and summaries removed, cwd replaced; original session, message, call, compaction and response IDs, counters, timestamps and sequence numbers retained. Hashes of all sources and fixtures, the writer files and the format history are in adapter/dsh/testdata/live-0.3.0-rc.5.provenance.json. DSH stores no usage for the session title call and for a failed compaction. Live reasoning is absent: the real 0.3.0-rc.5 writer drops the counter on both shipped provider routes, also when a local stub sends 50 reasoning tokens (adapter/dsh/testdata/writer-0.3.0-rc.5-reasoning.jsonl and writer-0.3.0-rc.5-reasoning-pi-ai.jsonl). Versions up to 0.1.6-alpha.2 store it; the real 0.1.5-rc.3 writer with the same stub stored reasoning 50 inside output 70, total 1070 (writer-0.1.5-rc.3-reasoning.jsonl). TestWriterReasoningIsInsideOutput checks all three. The reasoning flag is set only on the surface that 0.1.5-rc.3 wrote. It rests on that real writer with stub counters (TestWriterReasoningIsInsideOutput), not on a live value. 0.3.0-rc.5 stores no separate reasoning counter.",
       "surfaces": [
         {
-          "name": "session transcript JSONL and zstd frames",
+          "name": "session.v4 transcript JSONL and zstd frames",
+          "origin": "live",
+          "fixture": "adapter/dsh/testdata/live-0.3.0-rc.5.jsonl",
+          "package": "./adapter/dsh",
+          "oracle": "TestLive030RC5Replay",
+          "discriminator": "file name session.vN.jsonl[.zstd]; assistant/message embeds data.stream instead of sourceEventSeqs",
+          "required_anchors": [
+            "header version >= 2",
+            "type=assistant/message",
+            "seq",
+            "time",
+            "data.message.id",
+            "data.usage.inputTokens/outputTokens when the embedded stream has a usage chunk"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "session.v4 transcript of a forked sub-agent",
+          "origin": "live",
+          "fixture": "adapter/dsh/testdata/live-0.3.0-rc.5-fork-child.jsonl",
+          "package": "./adapter/dsh",
+          "oracle": "TestLive030RC5ForkCountsParentHistoryOnce",
+          "discriminator": "header isSeeded=true; the last session/end-seed with inherited=true ends the copied parent records",
+          "required_anchors": [
+            "header version >= 2",
+            "type=assistant/message",
+            "seq",
+            "time",
+            "data.message.id",
+            "data.usage.inputTokens/outputTokens when the embedded stream has a usage chunk"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "session.v4 compaction summary calls",
+          "origin": "live",
+          "fixture": "adapter/dsh/testdata/live-0.3.0-rc.5-compaction.jsonl",
+          "package": "./adapter/dsh",
+          "oracle": "TestLive030RC5CompactionSummariesCount",
+          "discriminator": "type=compaction/summary with data.usage",
+          "required_anchors": [
+            "type=compaction/summary",
+            "data.compactionId",
+            "data.usage"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "session.v3 transcript written by 0.1.5-rc.3",
+          "origin": "live",
+          "fixture": "adapter/dsh/testdata/live-0.1.5-rc.3.jsonl",
+          "package": "./adapter/dsh",
+          "oracle": "TestLiveContinuedSessionsCountOnce",
+          "discriminator": "file name session.vN.jsonl[.zstd]; assistant/message embeds data.stream instead of sourceEventSeqs",
+          "required_anchors": [
+            "header version >= 2",
+            "type=assistant/message",
+            "seq",
+            "time",
+            "data.message.id",
+            "data.usage.inputTokens/outputTokens when the embedded stream has a usage chunk"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": true
+          }
+        },
+        {
+          "name": "session.jsonl format 0 transcript with source ranges, written by 0.1.2-rc.1",
+          "origin": "live",
+          "fixture": "adapter/dsh/testdata/live-0.1.2-rc.1.jsonl",
+          "package": "./adapter/dsh",
+          "oracle": "TestLiveContinuedSessionsCountOnce",
+          "discriminator": "sourceEventSeqs holds [first,last] pairs",
+          "required_anchors": [
+            "type=assistant/message",
+            "seq",
+            "time",
+            "data.message.id",
+            "data.usage when a referenced accounting chunk supplied it"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "session.jsonl format 0 transcript, written by 0.1.0-rc.6",
           "origin": "live",
           "fixture": "adapter/dsh/testdata/live-0.1.0-rc.6.jsonl",
           "package": "./adapter/dsh",
@@ -587,7 +703,7 @@
             "joined_activity": true,
             "unattributed_activity": false,
             "turn_context": false,
-            "reasoning": true
+            "reasoning": false
           }
         }
       ],
@@ -595,7 +711,7 @@
         {
           "name": "split-identity",
           "package": "./adapter/dsh",
-          "test": "TestForkedSessionReplaysCollapseOntoTheParent"
+          "test": "TestLiveContinuedSessionsCountOnce"
         },
         {
           "name": "cumulative-vs-event",
@@ -604,7 +720,7 @@
         },
         {
           "name": "assigned-not-accumulated",
-          "not_applicable": "DSH accounting is attached to assistant message events; no supported session last-value token column is read."
+          "not_applicable": "DSH accounting is attached to one record per model call; no session last-value token column is read."
         }
       ],
       "gaps": []
