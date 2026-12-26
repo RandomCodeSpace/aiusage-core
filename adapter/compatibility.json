@@ -456,7 +456,7 @@
           "fixture": "adapter/clinecli/testdata/live-3.0.77/second",
           "package": "./adapter/clinecli",
           "oracle": "TestLive3077Replay",
-          "discriminator": "copied messages older than their session, metadata.importedFrom, and a subagent document",
+          "discriminator": "message ids copied from the session in metadata.fork, metadata.importedFrom, and a subagent document",
           "required_anchors": [
             "id",
             "role",

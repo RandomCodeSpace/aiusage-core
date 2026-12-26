@@ -177,7 +177,7 @@ func TestCopiedMessagesAreNotCounted(t *testing.T) {
 		{"id":"new","role":"assistant","ts":1798311093137,"metrics":{"inputTokens":10,"outputTokens":1}}]}`
 	const marker = `{"metadata":{"importedFrom":{"importedAt":"2026-12-26T18:51:16.139Z"}}}`
 	for _, tc := range []struct{ name, id, mode, sidecar, want string }{
-		{"fork or restore", "1798311017698_abcde", "user", `{}`, "undated new"},
+		{"restore without a mark", "1798311017698_abcde", "user", `{}`, "new"},
 		{"import", "1797760800000_abcde", "import", marker, "new"},
 		// Before 3.0.62 an import did not set the origin mode.
 		{"import without origin", "1797760800000_abcde", "user", marker, "new"},

@@ -46,7 +46,14 @@ other tool (2,116 tokens). An adapter that counts each message with metrics give
 Source: tag `cli-v3.0.77`, commit `04dc845136b7f7fdaed5b094bd50f876ae677545`.
 
 - The fork (`forkCurrentSession`) and the checkpoint restore start a new session
-  with the old messages. Only the fork writes `metadata.fork`.
+  with the old messages and the old message ids. The fork writes `metadata.fork`.
+  A restore through the hub writes `metadata.restoredFromSessionId`.
+- Two paths record no source, in 3.0.60 and 3.0.77: a restore without a hub
+  (`LocalRuntimeHost.restoreSession`), and the recovery of a session that the hub
+  lost (`recoverMissingActiveSession`).
+- `createMessage` gives each own message the id `msg_` and eight characters.
+  Imported messages have no id, and `normalizeStoredMessageModelMetadata` gives them
+  a bare nanoid of 21 characters.
 - The import exists since 3.0.61. `origin.mode` is `import` since 3.0.62. The
   manifest has `metadata.importedFrom.importedAt` in all these versions.
 - `normalizeUsage` subtracts the reported reasoning tokens from `outputTokens`

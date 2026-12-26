@@ -85,12 +85,28 @@
 // sessions of Claude Code, Codex and OpenCode, and the messages keep the usage
 // that the other tool recorded. That usage is already counted: in the source
 // session, or by the adapter of the other tool. The dedup key cannot catch it,
-// because the session id is different. So a message counts only when it is as new
-// as the session that holds it. The session id starts with the creation time in
-// milliseconds. An imported session keeps the original start time in its id, so
-// there the limit is `metadata.importedFrom.importedAt` in the sidecar. If the
-// source session is deleted before the first collection, its usage is lost: this
-// understates, and never counts twice.
+// because the session id is different. The sidecar says where a session comes
+// from, and only the main document of such a session is filtered:
+//
+//   - `metadata.fork.forkedFromSessionId` or `metadata.restoredFromSessionId`:
+//     messages whose id is in the document of the source session are copies.
+//     Without that document, the leading messages that are older than the session
+//     are copies.
+//   - `metadata.importedFrom`: Cline gives imported messages a bare nanoid as id,
+//     and its own answers "msg_" and eight characters. For an id of another form,
+//     messages older than `importedAt` are copies.
+//   - No mark. Two paths of the CLI (3.0.60 and 3.0.77) copy messages and record no
+//     source: a checkpoint restore without a hub, and the recovery of a session
+//     that the hub lost. The document then starts with a message that is older than
+//     the time in the session id. Its leading older messages are copies. An
+//     ordinary session starts with a message of its own, so a later change of the
+//     clock removes nothing from it.
+//
+// Cline writes `importedFrom` after the messages. An import without it gives no
+// rows and no checkpoint, so the next pass reads it again. The checkpoint also
+// holds the size and mtime of the sidecar, because a later sidecar can change the
+// selection. If the source session is deleted before the first collection, its
+// usage is lost: this understates, and never counts twice.
 //
 // # Usage that Cline does not write
 //
@@ -141,8 +157,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -190,6 +206,10 @@ const (
 
 	// originImport is the origin mode of a session imported from another tool.
 	originImport = "import"
+	// ownIDPrefix starts the id of each message that Cline itself creates.
+	ownIDPrefix = "msg_"
+	// nanoidLen is the length of the id that Cline gives a message without one.
+	nanoidLen = 21
 
 	// Source.Meta keys carrying the index metadata Collect reuses.
 	metaSession  = "session"
@@ -511,20 +531,38 @@ func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Obser
 	return a.CollectIncremental(ctx, src, nil)
 }
 
+// ckptState is the adapter-specific half of the checkpoint: the file stamp of the
+// sidecar, which decides which messages are copies. Zero means no sidecar.
+type ckptState struct {
+	SidecarSize  int64 `json:"sidecarSize"`
+	SidecarMTime int64 `json:"sidecarMtime"`
+}
+
+// sidecarState returns the encoded stamp of the sidecar of a message document.
+func sidecarState(messagesPath string) string {
+	var st ckptState
+	if fi, err := os.Stat(sidecarPath(messagesPath)); err == nil && fi.Mode().IsRegular() {
+		st = ckptState{SidecarSize: fi.Size(), SidecarMTime: fi.ModTime().UnixNano()}
+	}
+	b, _ := json.Marshal(st) // two integers cannot fail
+	return string(b)
+}
+
 // CollectIncremental gates the document on its size and mtime and otherwise
 // re-parses it in full. There is no tail read to be had: Cline rewrites the
 // whole JSON document on every save, so a byte offset into the previous version
 // points into the middle of a different file. The full re-parse is safe because
 // the message ids it re-derives are the persisted dedup keys, which conflict-skip
-// on insert.
+// on insert. The gate includes the sidecar (see ckptState).
 func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
 	fi, err := os.Stat(src.Path)
 	if err != nil {
 		return adapter.Observation{}, fmt.Errorf("cline: stat %s: %w", src.Path, err)
 	}
 	size, mtime := fi.Size(), fi.ModTime().UnixNano()
-	if cp != nil && cp.Size == size && cp.MTimeNS == mtime {
-		return adapter.Observation{}, nil // untouched document: keep the stored checkpoint
+	state := sidecarState(src.Path)
+	if cp != nil && cp.Size == size && cp.MTimeNS == mtime && cp.State == state {
+		return adapter.Observation{}, nil // untouched files: keep the stored checkpoint
 	}
 
 	raw, err := os.ReadFile(src.Path) // read-only
@@ -542,15 +580,19 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 		return adapter.Observation{}, fmt.Errorf("cline: parse %s: %w", src.Path, err)
 	}
 
-	obs := a.build(d, src)
-	obs.Checkpoint = &model.SourceCheckpoint{
-		Tool: model.ToolCline, SourcePath: src.Path, Size: size, MTimeNS: mtime,
+	obs, final := a.build(d, src)
+	if final {
+		obs.Checkpoint = &model.SourceCheckpoint{
+			Tool: model.ToolCline, SourcePath: src.Path, Size: size, MTimeNS: mtime, State: state,
+		}
 	}
 	return obs, nil
 }
 
-// build turns one parsed document into its events and activity.
-func (a Adapter) build(d document, src adapter.Source) adapter.Observation {
+// build turns one parsed document into its events and activity. It reports false
+// when the origin of some messages is not known yet, so that no checkpoint hides
+// them.
+func (a Adapter) build(d document, src adapter.Source) (adapter.Observation, bool) {
 	sessionID := strings.TrimSpace(d.SessionID)
 	if sessionID == "" {
 		sessionID = strings.TrimSpace(src.Meta[metaSession])
@@ -562,20 +604,24 @@ func (a Adapter) build(d document, src adapter.Source) adapter.Observation {
 	if agent == "" {
 		agent = defaultAgent
 	}
-	side := readSidecar(src.Path)
+	side, sideErr := readSidecar(src.Path)
 	project := a.project(src, side)
-	ownSince, imported := ownMessagesSince(d, sessionID, side)
+	var copies copyFilter
+	final := true
+	if agent == defaultAgent { // a subagent document holds only its own messages
+		copies, final = findCopies(d, sessionID, src.Path, side, sideErr)
+	}
 	fallbackTime := parseISO(d.UpdatedAt)
 
 	var (
 		events   []model.UsageEvent
 		activity []model.ActivityEvent
 	)
-	for _, m := range d.Messages {
+	for i, m := range d.Messages {
 		if !strings.EqualFold(strings.TrimSpace(m.Role), roleAssistant) {
 			continue // only an assistant message carries usage or tool calls
 		}
-		if (m.TS > 0 && m.TS < ownSince) || (m.TS <= 0 && imported) {
+		if copies.has(i, m) {
 			continue // copied from another session, which already accounts for it
 		}
 		msgID := strings.TrimSpace(m.ID)
@@ -597,7 +643,7 @@ func (a Adapter) build(d document, src adapter.Source) adapter.Observation {
 		}
 		activity = append(activity, buildActivity(m, key, usageKey, sessionID, project, mdl, when, src.Path)...)
 	}
-	return adapter.Observation{Events: events, Activity: activity}
+	return adapter.Observation{Events: events, Activity: activity}, final
 }
 
 // project resolves the workspace path an event is attributed to: the index's
@@ -616,40 +662,165 @@ func (a Adapter) project(src adapter.Source, side sessionFile) string {
 	return defaultProject
 }
 
-// readSidecar reads <session id>.json beside the message document for its cwd
-// and its import marker. The sidecar also holds the user's prompt, the system
-// prompt and the running usage accumulator; none of the three has a field in
-// `sessionFile` to decode into, so none of them becomes a value here. A missing
-// or broken sidecar gives the zero value: subagent documents have none.
-func readSidecar(messagesPath string) sessionFile {
-	var s sessionFile
-	base := filepath.Base(messagesPath)
-	id := strings.TrimSuffix(base, messagesSuffix)
-	if id == base {
-		return s
+// sidecarPath returns the path of <session id>.json beside the message document,
+// or "" for a path that is not a message document.
+func sidecarPath(messagesPath string) string {
+	id, ok := strings.CutSuffix(messagesPath, messagesSuffix)
+	if !ok {
+		return ""
 	}
-	raw, err := os.ReadFile(filepath.Join(filepath.Dir(messagesPath), id+".json"))
-	if err != nil {
-		return s
-	}
-	_ = json.Unmarshal(raw, &s) // a wrong type in one field keeps the others
-	return s
+	return id + ".json"
 }
 
-// ownMessagesSince returns the unix millisecond from which messages belong to
-// this session, and whether the session was imported. Older messages are copies
-// (see the package comment). Zero means that the session names no such time.
-func ownMessagesSince(d document, sessionID string, side sessionFile) (int64, bool) {
-	since := sessionIDTime(sessionID)
-	if at := parseISO(side.Metadata.ImportedFrom.ImportedAt); !at.IsZero() {
-		return max(since, at.UnixMilli()), true
+// readSidecar reads the sidecar for its paths and the origin of the session. The
+// sidecar also holds the user's prompt, the system prompt and the running usage
+// accumulator; none of the three has a field in `sessionFile` to decode into, so
+// none of them becomes a value here. A missing sidecar gives os.ErrNotExist:
+// subagent documents have none. Anything but a regular file counts as missing,
+// because an open of a named pipe can block.
+func readSidecar(messagesPath string) (sessionFile, error) {
+	var s sessionFile
+	path := sidecarPath(messagesPath)
+	if !isFile(path) {
+		return s, os.ErrNotExist
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return s, err
+	}
+	return s, decodeLoose(raw, &s)
+}
+
+// decodeLoose accepts a wrong type in one field, which keeps the other fields.
+func decodeLoose(raw []byte, v any) error {
+	err := json.Unmarshal(raw, v)
+	var wrongType *json.UnmarshalTypeError
+	if errors.As(err, &wrongType) {
+		return nil
+	}
+	return err
+}
+
+// copyFilter tells which messages of a document are copies (see the package
+// comment). The zero value finds none.
+type copyFilter struct {
+	all      bool            // the origin is not known yet: hold back everything
+	ids      map[string]bool // ids in the document of the source session
+	prefix   int             // number of leading messages that are copies
+	imported bool            // imported from another tool
+	since    int64           // imported: the time of the import, unix milliseconds
+	bareIDs  bool            // no sidecar: hold back messages with an imported id
+}
+
+func (f copyFilter) has(i int, m message) bool {
+	id := strings.TrimSpace(m.ID)
+	switch {
+	case f.all || i < f.prefix || f.ids[id]:
+		return true
+	case f.imported:
+		return isBareNanoid(id) || !strings.HasPrefix(id, ownIDPrefix) && m.TS < f.since
+	}
+	return f.bareIDs && isBareNanoid(id)
+}
+
+// findCopies builds the filter for the main document of a session. It reports
+// false when the files do not settle the origin yet.
+func findCopies(d document, sessionID, path string, side sessionFile, sideErr error) (copyFilter, bool) {
+	created := sessionIDTime(sessionID)
+
+	if source := side.source(); source != "" && source != sessionID {
+		ids, err := sourceMessageIDs(path, source)
+		if err == nil {
+			return copyFilter{ids: ids}, true
+		}
+		for _, at := range []string{side.Metadata.Fork.ForkedAt, side.StartedAt} {
+			if t := parseISO(at); created == 0 && !t.IsZero() {
+				created = t.UnixMilli()
+			}
+		}
+		return copyFilter{prefix: olderPrefix(d.Messages, created)}, errors.Is(err, os.ErrNotExist)
+	}
+
+	f := copyFilter{prefix: olderPrefix(d.Messages, created)}
+	if from := side.Metadata.ImportedFrom; from.Tool != "" || from.ImportedAt != "" {
+		f.imported, f.since = true, max(created, 1) // an undated message is a copy
+		if at := parseISO(from.ImportedAt); !at.IsZero() {
+			f.since = max(f.since, at.UnixMilli())
+		}
+		return f, true
 	}
 	if strings.EqualFold(strings.TrimSpace(d.Origin.Mode), originImport) {
-		// Cline writes importedAt last. Without it the import is not complete,
-		// and the document holds only messages of the other tool.
-		return math.MaxInt64, true
+		return copyFilter{all: true}, false
 	}
-	return since, false
+	if sideErr == nil {
+		return f, true
+	}
+	// An import by Cline 3.0.61 has no origin mode; only the ids show it.
+	f.bareIDs = true
+	final := errors.Is(sideErr, os.ErrNotExist)
+	for i, m := range d.Messages[f.prefix:] {
+		if strings.EqualFold(strings.TrimSpace(m.Role), roleAssistant) && f.has(f.prefix+i, m) {
+			final = false
+		}
+	}
+	return f, final
+}
+
+// olderPrefix counts the leading messages that are older than the session. An
+// undated message belongs to the messages before it.
+func olderPrefix(msgs []message, created int64) int {
+	if len(msgs) == 0 || msgs[0].TS <= 0 {
+		return 0
+	}
+	for i, m := range msgs {
+		if m.TS >= created {
+			return i
+		}
+	}
+	return len(msgs)
+}
+
+// sourceMessageIDs reads the message ids of another session in the same sessions
+// directory. The error is os.ErrNotExist when there is no such document.
+func sourceMessageIDs(path, source string) (map[string]bool, error) {
+	if source != filepath.Base(source) || source == "." || source == ".." {
+		return nil, os.ErrNotExist // not a session id: never leave the directory
+	}
+	doc := filepath.Join(filepath.Dir(filepath.Dir(path)), source, source+messagesSuffix)
+	if !isFile(doc) {
+		return nil, os.ErrNotExist
+	}
+	raw, err := os.ReadFile(doc)
+	if err != nil {
+		return nil, err
+	}
+	var d struct {
+		Messages []struct {
+			ID string `json:"id"`
+		} `json:"messages"`
+	}
+	if err := decodeLoose(raw, &d); err != nil {
+		return nil, err
+	}
+	ids := make(map[string]bool, len(d.Messages))
+	for _, m := range d.Messages {
+		ids[strings.TrimSpace(m.ID)] = true
+	}
+	return ids, nil
+}
+
+// isBareNanoid reports whether id is what Cline gives a message that came without
+// an id, as all imported messages do.
+func isBareNanoid(id string) bool {
+	if len(id) != nanoidLen || strings.HasPrefix(id, ownIDPrefix) {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // sessionIDTime returns the creation time in a session id of Cline's own form,
@@ -825,16 +996,33 @@ type contentBlock struct {
 }
 
 // sessionFile is the per-session sidecar reduced to the two path fields the
-// project attribution needs and the time of an import. Its `prompt`,
-// `metadata.systemPrompt` and `metadata.usage` accumulator have no field here.
+// project attribution needs and the marks of a fork, a restore and an import. Its
+// `prompt`, `metadata.systemPrompt` and `metadata.usage` accumulator have no field
+// here.
 type sessionFile struct {
+	StartedAt     string `json:"started_at"`
 	Cwd           string `json:"cwd"`
 	WorkspaceRoot string `json:"workspace_root"`
 	Metadata      struct {
-		ImportedFrom struct {
+		Fork struct {
+			ForkedFromSessionID string `json:"forkedFromSessionId"`
+			ForkedAt            string `json:"forkedAt"`
+		} `json:"fork"`
+		RestoredFromSessionID string `json:"restoredFromSessionId"`
+		ImportedFrom          struct {
+			Tool       string `json:"tool"`
 			ImportedAt string `json:"importedAt"`
 		} `json:"importedFrom"`
 	} `json:"metadata"`
+}
+
+// source returns the id of the session that the messages were copied from. A fork
+// also inherits the other marks of its source, so its own mark comes first.
+func (s sessionFile) source() string {
+	if id := strings.TrimSpace(s.Metadata.Fork.ForkedFromSessionID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(s.Metadata.RestoredFromSessionID)
 }
 
 // toolCalls returns the message's tool_use blocks, in document order. A block
