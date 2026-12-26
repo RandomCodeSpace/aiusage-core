@@ -46,6 +46,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -276,42 +277,6 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 	return sources, nil
 }
 
-// rolloverActive returns the export file that path is an archive of. With
-// COPILOT_OTEL_FILE_EXPORTER_MAX_BYTES (CLI 1.0.122 and later) the CLI renames a
-// full export to <stem>.<n>.<ext>, or <stem>.<n> without an extension.
-func rolloverActive(path string) (string, bool) {
-	ext := filepath.Ext(path)
-	stem := strings.TrimSuffix(path, ext)
-	if isRolloverNumber(ext) {
-		return stem, true
-	}
-	if num := filepath.Ext(stem); isRolloverNumber(num) {
-		return strings.TrimSuffix(stem, num) + ext, true
-	}
-	return "", false
-}
-
-func isRolloverNumber(ext string) bool {
-	n, err := strconv.ParseUint(strings.TrimPrefix(ext, "."), 10, 63)
-	return err == nil && n > 0
-}
-
-// rolloverArchives lists the archives beside one export file.
-func rolloverArchives(active string) []string {
-	entries, err := os.ReadDir(filepath.Dir(active))
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, de := range entries {
-		p := filepath.Join(filepath.Dir(active), de.Name())
-		if a, ok := rolloverActive(p); ok && a == filepath.Clean(active) && adapter.WalkEntryIsFile(de, p) {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
 // absFile resolves path and reports whether it names an existing regular file.
 func absFile(path string) (string, bool) {
 	if abs, err := filepath.Abs(path); err == nil {
@@ -361,16 +326,27 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 	if err != nil {
 		return adapter.Observation{}, nil // absent/unreadable: nothing to report (opt-in feature)
 	}
-	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
-	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS {
+	if cp != nil && cp.Size == fi.Size() && cp.MTimeNS == fi.ModTime().UnixNano() {
 		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 	}
 
+	f, err := os.Open(src.Path) // O_RDONLY
+	if err != nil {
+		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
+	}
+	defer f.Close()
+	// A rollover can put a new file at this path after the check above.
+	if fi, err = f.Stat(); err != nil {
+		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
+	}
 	newCp := &model.SourceCheckpoint{
-		Tool: model.ToolCopilot, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
+		Tool: model.ToolCopilot, SourcePath: src.Path, Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano(),
+	}
+	if cp != nil {
+		newCp.State = cp.State
 	}
 
-	records, skipped, err := readRecords(src.Path)
+	records, skipped, err := readRecords(f)
 	if err != nil {
 		// Failed or partial read: no checkpoint, so the next cycle retries even
 		// if size+mtime are unchanged. Partial records are dropped too —
@@ -405,8 +381,24 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 		}
 	}
 
-	emitted := dropRolledOverSummaries(filterEmitted(cands), src.Path)
-	attributeSubAgentCost(emitted, spans, costDBOf(src))
+	emitted := filterEmitted(cands)
+	if newCp.State == stateRolledOver {
+		emitted = slices.DeleteFunc(emitted, isRepeat)
+	}
+	before := len(emitted)
+	emitted, err = dropArchivedRepeats(emitted, src.Path)
+	if err != nil {
+		// Unknown repeats: hold the file back rather than count twice.
+		return adapter.Observation{}, fmt.Errorf("copilot: read archives of %s: %w", src.Path, err)
+	}
+	if len(emitted) < before {
+		newCp.State = stateRolledOver
+	}
+	later, err := addSiblingSpans(emitted, spans, src.Path)
+	if err != nil {
+		return adapter.Observation{}, fmt.Errorf("copilot: read files beside %s: %w", src.Path, err)
+	}
+	attributeSubAgentCost(emitted, spans, later, costDBOf(src))
 	events := candidatesToEvents(emitted, src.Path)
 
 	return adapter.Observation{
@@ -473,7 +465,7 @@ func ancestorSpan(rec *otelRecord, spans map[string]*otelRecord, want func(*otel
 // 'agent'. It is the claude-code discipline applied to a span tree: the value
 // comes from an EXACT structural join and never from adjacency.
 //
-// The join is the span's own parent chain, inside one file. Every `chat` span
+// The join is the span's own parent chain, inside one export. Every `chat` span
 // has an `invoke_agent` span as its direct parent (measured: 43 of 43, at zero
 // hops), and that span carries `gen_ai.agent.name` when — and only when — the
 // turn ran as a subagent: the session's own agent is `gen_ai.agent.id =
@@ -552,18 +544,12 @@ type spanContextObj struct {
 	SpanID  json.RawMessage `json:"spanId"`
 }
 
-// readRecords streams the file line by line into typed records, keeping only
+// readRecords streams one export line by line into typed records, keeping only
 // lines that contain the "attributes" marker and decode as JSON objects. skipped
-// counts the oversized lines. A non-nil error (open or read failure) means the
-// read did not complete; the caller must not checkpoint the file.
-func readRecords(path string) (out []*otelRecord, skipped int, err error) {
-	f, err := os.Open(path) // O_RDONLY
-	if err != nil {
-		return nil, 0, err
-	}
-	defer f.Close()
-
-	skipped, err = eachLine(f, func(line []byte) error {
+// counts the oversized lines. A non-nil error means the read did not
+// complete; the caller must not checkpoint the file.
+func readRecords(r io.Reader) (out []*otelRecord, skipped int, err error) {
+	skipped, err = eachLine(r, func(line []byte) error {
 		if !bytes.Contains(line, []byte(attrMarker)) {
 			return nil
 		}
@@ -733,10 +719,10 @@ func toCandidate(rec *otelRecord, index int, fallbackTS time.Time, traceModels, 
 		input -= cacheRead
 	}
 	// Cache-write is a subset of input too. The vendor's own price rows prove it:
-	// input 4 + cache_read 1,739 + cache_write 3,379 = input_tokens 5,122. An
-	// exporter that reports its own total keeps its split, because that total
-	// decides what its input contains.
-	if totalAttr <= 0 && cacheCreation <= input {
+	// input 4 + cache_read 1,739 + cache_write 3,379 = input_tokens 5,122. Only an
+	// exporter whose own total has room for the cache writes beside the input
+	// keeps its split.
+	if cacheCreation <= input && (totalAttr <= 0 || input+cacheRead+cacheCreation+output > totalAttr) {
 		input -= cacheCreation
 	}
 
@@ -841,34 +827,6 @@ func filterEmitted(cands []*candidate) []*candidate {
 				!respHit(c, chatResp) && !respHit(c, infResp) && !respHit(c, turnResp)
 		}
 		if c.emit {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
-// dropRolledOverSummaries removes the agent-summary spans of a rolled-over
-// export. The CLI writes a summary after its chat spans, so a rollover can put
-// the two in different files. Suppression sees one file only and would keep the
-// summary, which repeats every call of the turn. The writers that roll over
-// always write the chat spans, so the summary adds nothing.
-//
-// The directory is read after the export file, and only when a summary survived.
-// A rollover between discovery and this read is therefore seen.
-func dropRolledOverSummaries(cands []*candidate, path string) []*candidate {
-	hasSummary := false
-	for _, c := range cands {
-		hasSummary = hasSummary || c.source == srcAgentSummarySpan
-	}
-	if !hasSummary {
-		return cands
-	}
-	if _, archive := rolloverActive(path); !archive && len(rolloverArchives(path)) == 0 {
-		return cands
-	}
-	var out []*candidate
-	for _, c := range cands {
-		if c.source != srcAgentSummarySpan {
 			out = append(out, c)
 		}
 	}

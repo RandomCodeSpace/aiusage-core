@@ -125,23 +125,25 @@ func collectSessionEvents(ctx context.Context, src adapter.Source, cp *model.Sou
 	if err != nil {
 		return adapter.Observation{}, nil // absent/unreadable: written lazily, so normal
 	}
-	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
-	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS && cp.State == sessionEventsState {
+	if cp != nil && cp.Size == fi.Size() && cp.MTimeNS == fi.ModTime().UnixNano() && cp.State == sessionEventsState {
 		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 	}
-	newCp := &model.SourceCheckpoint{
-		Tool: model.ToolCopilot, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
-		State: sessionEventsState,
-	}
-
-	session := sessionOf(src)
-	fallbackTS := fi.ModTime().UTC()
-
 	f, err := os.Open(src.Path) // O_RDONLY
 	if err != nil {
 		return adapter.Observation{}, nil
 	}
 	defer f.Close()
+	// The opened file, not the one that the check above saw, gives the checkpoint.
+	if fi, err = f.Stat(); err != nil {
+		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
+	}
+	newCp := &model.SourceCheckpoint{
+		Tool: model.ToolCopilot, SourcePath: src.Path, Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano(),
+		State: sessionEventsState,
+	}
+
+	session := sessionOf(src)
+	fallbackTS := fi.ModTime().UTC()
 
 	var activity []model.ActivityEvent
 	var started time.Time

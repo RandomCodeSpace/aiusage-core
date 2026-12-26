@@ -131,10 +131,13 @@ SELECT parent_tool_call_id, SUM(total_nano_aiu)
 // record. Those rows stay unpriced, which is honest, and the cost is not lost
 // from the store — only from our copy of it.
 //
+// later holds the records of the later files of a rolled-over export. Their chat
+// spans count here, because the pass over their own file can price them.
+//
 // A missing, unreadable or schema-changed store is not an error: the calls stay
 // unpriced and the pass keeps its usage. It is also read at most once per OTEL
 // file, and only when that file actually holds an unvalued call.
-func attributeSubAgentCost(cands []*candidate, spans map[string]*otelRecord, dbPath string) {
+func attributeSubAgentCost(cands []*candidate, spans map[string]*otelRecord, later []*otelRecord, dbPath string) {
 	if dbPath == "" {
 		return
 	}
@@ -155,6 +158,11 @@ func attributeSubAgentCost(cands []*candidate, spans map[string]*otelRecord, dbP
 	}
 	if len(owners) == 0 {
 		return
+	}
+	for _, rec := range later {
+		if isChatSpan(rec, rec.Attributes) && attrNumber(rec.Attributes, nanoAIUAttr) <= 0 {
+			perCall[spawningToolCallID(rec, spans)]++
+		}
 	}
 
 	costs, err := loadSubAgentCosts(dbPath)
