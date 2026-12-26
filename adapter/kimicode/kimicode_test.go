@@ -638,7 +638,7 @@ func TestNoActivityOrTurnContextIsClaimed(t *testing.T) {
 func TestWireDecodeIsAnAllowList(t *testing.T) {
 	want := map[string]bool{
 		"type": true, "time": true, "model": true, "modelAlias": true,
-		"turnStep": true, "usageScope": true, "usage": true,
+		"turnStep": true, "usageScope": true, "usage": true, "agentId": true,
 	}
 	got := jsonTagsOf(t, "wireLine")
 	if !reflect.DeepEqual(got, want) {
@@ -646,7 +646,7 @@ func TestWireDecodeIsAnAllowList(t *testing.T) {
 	}
 
 	wantUsage := map[string]bool{
-		"inputOther": true, "output": true, "inputCacheRead": true, "inputCacheCreation": true,
+		"inputOther": true, "output": true, "inputCacheRead": true, "inputCacheCreation": true, "source": true,
 	}
 	if gotUsage := jsonTagsOf(t, "tokenUsage"); !reflect.DeepEqual(gotUsage, wantUsage) {
 		t.Fatalf("tokenUsage json fields = %v, want %v", keys(gotUsage), keys(wantUsage))
