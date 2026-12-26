@@ -27,6 +27,23 @@ import (
 // most once. It is deliberately a SECOND watermark: usage comes from a
 // different table that advances at its own pace.
 //
+// A new row is not always a new message. Goose writes old messages again, with
+// the same message id and created_timestamp but new row ids, in two cases:
+//
+//   - A FORK (`--fork`, or a fork by an ACP client) copies the conversation into
+//     a new session. The `early` column marks the candidates: messages that are
+//     not newer than their session. Such a message is a copy when an older
+//     session has a message with the same id, second and tool requests (see
+//     originalsQuery). The message id alone is not enough, because a provider can
+//     use a short one ("chatcmpl-543") again.
+//   - A REWRITE of one session (`--edit`, and compaction in goose 1.46) deletes
+//     all its rows and inserts them again. The `known` column finds this: the
+//     session has no row at or below the watermark, and the message is not newer
+//     than the last usage_ledger row that was read. Goose writes a ledger row
+//     after the message that it belongs to, so that message was read too.
+//
+// Goose does not copy or change usage_ledger rows in these cases.
+//
 // `messages` is NOT append-only, and the watermark is honest about what that
 // costs. Read out of the shipped goose 1.46 binary, the writer carries
 // `UPDATE messages SET content_json = ? WHERE id = ?` (an in-place rewrite of a
@@ -56,15 +73,108 @@ import (
 //     MESSAGE — one query over the message's whole row range — the day this
 //     adapter learns to attribute.
 const activityQuery = `SELECT m.id, m.message_id, m.session_id, m.created_timestamp,
-	m.content_json, s.working_dir
+	m.content_json, s.working_dir,
+	NOT EXISTS (SELECT 1 FROM messages p WHERE p.session_id = m.session_id AND p.id <= ?1)
+		AND ` + messageSecond + ` <= COALESCE((SELECT l.created_timestamp FROM usage_ledger l
+			WHERE l.session_id = m.session_id AND l.id <= ?2 ORDER BY l.id DESC LIMIT 1), 0) AS known,
+	COALESCE(m.message_id != '' AND ` + notNewer + `, 0) AS early
 	FROM messages m
 	LEFT JOIN sessions s ON s.id = m.session_id
-	WHERE m.id > ? AND m.role = 'assistant'
+	WHERE m.id > ?1 AND m.role = 'assistant'
 	ORDER BY m.id`
 
+// messageSecond is the time of a message. Messages store Unix seconds or, after an
+// import, milliseconds.
+const messageSecond = `CASE WHEN m.created_timestamp > 10000000000
+	THEN m.created_timestamp / 1000 ELSE m.created_timestamp END`
+
+// notNewer is true for a message that is not newer than its session, as all
+// messages of a new fork are. Sessions store text.
+const notNewer = messageSecond + `
+	<= CAST(strftime('%s', s.created_at) AS INTEGER)`
+
+// originalsQuery reads all messages with calls that share a message id with an
+// early message above the watermark. It runs once per pass, because a search per
+// message is quadratic when many messages have the same id.
+const originalsQuery = `SELECT o.message_id, o.created_timestamp, o.session_id, o.content_json,
+	julianday(os.created_at), os.rowid
+	FROM messages o
+	JOIN sessions os ON os.id = o.session_id
+	WHERE o.role = 'assistant' AND o.content_json LIKE '%oolRequest"%'
+	AND julianday(os.created_at) IS NOT NULL
+	AND o.message_id IN (SELECT m.message_id FROM messages m
+		JOIN sessions s ON s.id = m.session_id
+		WHERE m.id > ?1 AND m.role = 'assistant' AND m.message_id != ''
+		AND m.content_json LIKE '%oolRequest"%' AND ` + notNewer + `)`
+
+// copyKey is what a copied message has in common with its original. The content
+// itself can differ: goose adds generated titles to the `_meta` of a tool request
+// in place (update_tool_request_meta), also after a fork. The ids and names of
+// the requests stay.
+type copyKey struct {
+	messageID string
+	createdTS int64
+	requests  string
+}
+
+// requestKey joins the ids and names of the tool requests of a message, in order.
+func requestKey(content []byte) string {
+	var blocks []contentBlock
+	if err := json.Unmarshal(content, &blocks); err != nil {
+		return ""
+	}
+	var key strings.Builder
+	for _, b := range blocks {
+		if !b.isRequest() {
+			continue
+		}
+		name := ""
+		if b.ToolCall != nil && b.ToolCall.Value != nil {
+			name = b.ToolCall.Value.Name
+		}
+		key.WriteString(strconv.Quote(b.ID) + strconv.Quote(name))
+	}
+	return key.String()
+}
+
+// originals returns the oldest session that holds each message.
+func originals(ctx context.Context, db *sql.DB, watermark int64) (map[copyKey]string, error) {
+	rows, err := db.QueryContext(ctx, originalsQuery, watermark)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type holder struct {
+		session string
+		created float64
+		row     int64
+	}
+	oldest := make(map[copyKey]holder)
+	for rows.Next() {
+		var (
+			key     copyKey
+			h       holder
+			content []byte
+		)
+		if err := rows.Scan(&key.messageID, &key.createdTS, &h.session, &content, &h.created, &h.row); err != nil {
+			return nil, err
+		}
+		key.requests = requestKey(content)
+		old, ok := oldest[key]
+		if !ok || h.created < old.created || h.created == old.created && h.row < old.row {
+			oldest[key] = h
+		}
+	}
+	sessions := make(map[copyKey]string, len(oldest))
+	for key, h := range oldest {
+		sessions[key] = h.session
+	}
+	return sessions, rows.Err()
+}
+
 // contentBlock is the ALLOW-LIST decode of one block of messages.content_json.
-// It is names and counts only, enforced by the shape rather than by a filter:
-// there is no field for a tool's `arguments`, none for a text block's `text`,
+// It is names, counts and the request id (see copyKey) only, enforced by the
+// shape rather than by a filter: there is no field for a tool's `arguments`, none for a text block's `text`,
 // none for a thinking block, so encoding/json DISCARDS every one of them while
 // parsing and the content never becomes a value in this process.
 //
@@ -75,8 +185,14 @@ const activityQuery = `SELECT m.id, m.message_id, m.session_id, m.created_timest
 // later change forgot to exclude them.
 type contentBlock struct {
 	Type     string     `json:"type"`
+	ID       string     `json:"id"`
 	ToolCall *toolCall  `json:"toolCall"`
 	Meta     *blockMeta `json:"_meta"`
+}
+
+// isRequest reports whether the block is a tool request.
+func (b contentBlock) isRequest() bool {
+	return b.Type == "toolRequest" || b.Type == "frontendToolRequest"
 }
 
 // toolCall is goose's tool_result_serde envelope reduced to the name. A failed
@@ -99,21 +215,29 @@ type blockMeta struct {
 // reports whether the read completed: activity is a secondary observation and
 // must never cost a cycle its usage events, so a failure here is reported by
 // holding the checkpoint back rather than by failing the source.
-func collectActivity(ctx context.Context, db *sql.DB, path string, watermark int64) ([]model.ActivityEvent, int64, bool) {
-	rows, err := db.QueryContext(ctx, activityQuery, watermark)
+//
+// usageMark is the ledger watermark before this pass.
+func collectActivity(ctx context.Context, db *sql.DB, path string, watermark, usageMark int64) ([]model.ActivityEvent, int64, bool) {
+	rows, err := db.QueryContext(ctx, activityQuery, watermark, usageMark)
 	if err != nil {
 		return nil, watermark, false
 	}
 	defer rows.Close()
 
+	type found struct {
+		calls []model.ActivityEvent
+		early bool
+		key   copyKey
+	}
 	var (
-		calls    []model.ActivityEvent
+		messages []found
+		anyEarly bool
 		consumed = watermark
 		clean    = true
 	)
 	for rows.Next() {
 		if ctx.Err() != nil {
-			return calls, consumed, false
+			return nil, watermark, false
 		}
 		var (
 			rowID      int64
@@ -122,24 +246,48 @@ func collectActivity(ctx context.Context, db *sql.DB, path string, watermark int
 			createdTS  int64
 			content    sql.NullString
 			workingDir sql.NullString
+			known      bool
+			early      bool
 		)
-		if err := rows.Scan(&rowID, &messageID, &sessionID, &createdTS, &content, &workingDir); err != nil {
+		if err := rows.Scan(&rowID, &messageID, &sessionID, &createdTS, &content, &workingDir, &known, &early); err != nil {
 			clean = false
 			continue
 		}
-		if content.Valid && content.String != "" {
-			calls = append(calls, messageCalls(
+		if !known && content.Valid && content.String != "" {
+			f := found{early: early, calls: messageCalls(
 				[]byte(content.String), rowID, messageID.String, sessionID,
-				createdTS, strings.TrimSpace(workingDir.String), path)...)
+				createdTS, strings.TrimSpace(workingDir.String), path)}
+			if len(f.calls) > 0 {
+				if early {
+					anyEarly = true
+					f.key = copyKey{messageID.String, createdTS, requestKey([]byte(content.String))}
+				}
+				messages = append(messages, f)
+			}
 		}
 		if clean {
 			consumed = rowID
 		}
 	}
-	if rows.Err() != nil {
-		clean = false
+	if rows.Err() != nil || !clean {
+		return nil, watermark, false
 	}
-	return calls, consumed, clean
+	rows.Close() // the database has one connection
+
+	var oldest map[copyKey]string
+	if anyEarly {
+		if oldest, err = originals(ctx, db, watermark); err != nil {
+			return nil, watermark, false
+		}
+	}
+	var calls []model.ActivityEvent
+	for _, f := range messages {
+		if session, ok := oldest[f.key]; f.early && ok && session != f.calls[0].SessionID {
+			continue // a copy of a message in an older session
+		}
+		calls = append(calls, f.calls...)
+	}
+	return calls, consumed, true
 }
 
 // messageCalls turns one assistant message's content into activity rows.
@@ -218,9 +366,7 @@ func messageCalls(content []byte, rowID int64, messageID, sessionID string, crea
 // the developer extension distinct from `shell` from anything else; when the
 // name already carries the prefix it is left exactly as goose wrote it.
 func callName(b contentBlock) (string, bool) {
-	switch b.Type {
-	case "toolRequest", "frontendToolRequest":
-	default:
+	if !b.isRequest() {
 		return "", false
 	}
 	if b.ToolCall == nil || b.ToolCall.Value == nil {

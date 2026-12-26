@@ -57,6 +57,15 @@
 // the store reports the calls as unattributed rather than as free. See
 // activity.go.
 //
+// COPIED CALLS. `--fork` and `--edit` write old messages again, and activity.go
+// skips these copies. Three cases remain:
+//   - A fork counts its copy of a call when the original message is gone before the
+//     poll, by a delete of the session or by a rewind.
+//   - A call counts again when a poll read its message but not yet its ledger row,
+//     and an edit came before the next poll.
+//   - An edit before the next poll loses an unread call at the same second as the
+//     last ledger row that was read.
+//
 // CRITICAL: strictly read-only. The DSN is mode=ro plus query_only(1) plus
 // busy_timeout — never immutable=1, because goose holds this database open in
 // WAL mode and writes it live; an immutable reader ignores the WAL and would
@@ -282,7 +291,7 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 
 	obs := adapter.Observation{Events: events}
 	msgConsumed := msgMark
-	if calls, consumed, ok := collectActivity(ctx, db, src.Path, msgMark); ok {
+	if calls, consumed, ok := collectActivity(ctx, db, src.Path, msgMark, usageMark); ok {
 		obs.Activity = calls
 		msgConsumed = consumed
 	} else {
