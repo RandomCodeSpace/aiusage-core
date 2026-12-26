@@ -56,6 +56,10 @@ var (
 	maxDecoded = int64(4 << 30)
 )
 
+// maxWindow limits the memory that a zstd frame can ask for before its data is
+// checked. It is the default limit of the zstd library.
+const maxWindow = 128 << 20
+
 // HomeEnv names the environment variable that moves the Codex home, and with it
 // every session transcript this adapter reads. Exported for the same reason
 // claudecode.ConfigDirEnv is: what gets collected is decided here, not by the
@@ -220,6 +224,8 @@ func lineIsInteresting(raw []byte) bool {
 // after the offset IN FULL instead of as a delta. Model is the turn_context
 // carry-forward, which a tail read would otherwise miss.
 type ckptState struct {
+	// Version 1 has no LastUsage, CacheWrite and Inherited, and its reader did not
+	// know the usage of compactions.
 	Version   int    `json:"version,omitempty"`
 	Model     string `json:"model,omitempty"`
 	HavePrev  bool   `json:"havePrev,omitempty"`
@@ -228,6 +234,8 @@ type ckptState struct {
 	Output    int64  `json:"output,omitempty"`
 	Reasoning int64  `json:"reasoning,omitempty"`
 	Total     int64  `json:"total,omitempty"`
+	// CacheWrite is a part of the cumulative baseline.
+	CacheWrite int64 `json:"cacheWrite,omitempty"`
 	// LastUsage is the usage of the last counted token_count record.
 	LastUsage []int64 `json:"last,omitempty"`
 	// Inherited is true while a forked sub-agent rollout repeats its parent.
@@ -271,23 +279,21 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		counted int64
 	)
 	if cp != nil {
-		if cp.Size == size && cp.MTimeNS == mtimeNS {
+		var old ckptState
+		if json.Unmarshal([]byte(cp.State), &old) != nil && cp.State != "" {
+			old = ckptState{} // unknown history: replay it like the oldest state
+		}
+		if cp.Size == size && cp.MTimeNS == mtimeNS && old.Version != 1 {
 			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 		}
 		// Tail-read only on pure growth. A shrink or same-size change means
 		// unknown history: restart from zero with a fresh baseline.
-		if size > cp.Size && cp.Offset >= 0 && cp.Offset <= size && !strings.HasSuffix(src.Path, extCompressed) && endsLine(f, cp.Offset) {
-			start = cp.Offset
-			if cp.State != "" {
-				if err := json.Unmarshal([]byte(cp.State), &state); err != nil {
-					start, state = 0, ckptState{}
-				}
-			}
-		} else if cp.State != "" {
-			var old ckptState
-			if json.Unmarshal([]byte(cp.State), &old) == nil {
-				counted = old.Total
-			}
+		// A version 1 file is read once more: the keys of its known rows are the
+		// same, and the read adds the usage that version 1 did not find.
+		if old.Version != 1 && size > cp.Size && cp.Offset >= 0 && cp.Offset <= size && !isCompressed(src.Path) && endsLine(f, cp.Offset) {
+			start, state = cp.Offset, old
+		} else {
+			counted = old.Total
 		}
 	}
 	if start > 0 && state.Version < 1 {
@@ -306,8 +312,8 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 
 	var input io.Reader = f
 	limit := &io.LimitedReader{N: 1}
-	if strings.HasSuffix(strings.ToLower(src.Path), extCompressed) {
-		dec, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+	if isCompressed(src.Path) {
+		dec, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxWindow))
 		if err != nil {
 			return adapter.Observation{}, fmt.Errorf("codex: open %s: %w", src.Path, err)
 		}
@@ -325,7 +331,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		curModel  = state.Model
 		prevTotal = rawTokens{
 			input: state.Input, cached: state.Cached, output: state.Output,
-			reasoning: state.Reasoning, total: state.Total,
+			reasoning: state.Reasoning, total: state.Total, cacheWrite: state.CacheWrite,
 		}
 		havePrev = state.HavePrev
 		consumed = start
@@ -335,7 +341,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		// and counted if the file has no such end.
 		inherited = state.Inherited
 		held      []model.UsageEvent
-		head      time.Time // time of the first record
+		head      time.Time // time of the session header
 	)
 
 	var diagnostics error
@@ -367,7 +373,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 				inherited = true
 			}
 			if counted > 0 {
-				head = recordTime(raw)
+				head = headerTime(raw)
 			}
 		}
 		if inherited && bytes.Contains(raw, markerAgentStart) {
@@ -453,11 +459,12 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		return adapter.Observation{Events: events, Activity: activity}, diagnostics
 	}
 	newState, err := json.Marshal(ckptState{
-		Version: 1,
+		Version: 2,
 		Model:   curModel, HavePrev: havePrev,
 		Input: prevTotal.input, Cached: prevTotal.cached, Output: prevTotal.output,
 		Reasoning: prevTotal.reasoning, Total: prevTotal.total,
-		LastUsage: last.slice(), Inherited: inherited,
+		CacheWrite: prevTotal.cacheWrite,
+		LastUsage:  last.slice(), Inherited: inherited,
 	})
 	if err != nil {
 		return adapter.Observation{Events: events, Activity: activity}, nil // no checkpoint; next cycle re-reads
@@ -470,6 +477,11 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 			Size: size, MTimeNS: mtimeNS, Offset: consumed, State: string(newState),
 		},
 	}, diagnostics
+}
+
+// isCompressed reports whether Codex compressed the rollout at path.
+func isCompressed(path string) bool {
+	return strings.HasSuffix(strings.ToLower(path), extCompressed)
 }
 
 // readRecord returns the next line and its length. It reads a line above maxRecord
@@ -513,12 +525,13 @@ func isMigrated(line map[string]json.RawMessage, ev model.UsageEvent, head time.
 	return !head.IsZero() && ev.EventTime.Equal(head) && typeOf(line["type"]) == "event_msg"
 }
 
-// recordTime returns the time of a raw record, or zero.
-func recordTime(raw []byte) time.Time {
+// headerTime returns the time of a session_meta record, or zero.
+func headerTime(raw []byte) time.Time {
 	var rec struct {
+		Type      string    `json:"type"`
 		Timestamp time.Time `json:"timestamp"`
 	}
-	if json.Unmarshal(raw, &rec) != nil {
+	if json.Unmarshal(raw, &rec) != nil || rec.Type != "session_meta" {
 		return time.Time{}
 	}
 	return rec.Timestamp
@@ -805,7 +818,9 @@ func (a Adapter) sessionID(src adapter.Source) string {
 	} else {
 		rel = filepath.Base(src.Path)
 	}
-	rel = strings.TrimSuffix(rel, extCompressed)
+	if isCompressed(rel) {
+		rel = rel[:len(rel)-len(extCompressed)]
+	}
 	rel = strings.TrimSuffix(rel, filepath.Ext(rel))
 	return filepath.ToSlash(rel)
 }

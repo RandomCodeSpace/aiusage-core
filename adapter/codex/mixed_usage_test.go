@@ -68,7 +68,7 @@ func TestMixedUsageUpgradesLegacyCheckpointWithoutReemittingHistory(t *testing.T
 			if err != nil || len(next.Events) != 1 || next.Events[0].TotalTokens != 60 {
 				t.Fatalf("legacy checkpoint emitted history or wrong delta: %+v %v", next, err)
 			}
-			if next.Checkpoint == nil || !strings.Contains(next.Checkpoint.State, `"version":1`) {
+			if next.Checkpoint == nil || !strings.Contains(next.Checkpoint.State, `"version":2`) {
 				t.Fatalf("checkpoint not upgraded: %+v", next.Checkpoint)
 			}
 		})

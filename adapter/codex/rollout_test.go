@@ -163,3 +163,84 @@ func TestDamagedRolloutHasLimits(t *testing.T) {
 		}
 	}
 }
+
+// collectAt writes content to path and collects it with cp.
+func collectAt(t *testing.T, path string, cp *model.SourceCheckpoint, content string) adapter.Observation {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	obs, err := Adapter{}.CollectIncremental(context.Background(), adapter.Source{Path: path}, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return obs
+}
+
+// A checkpoint of v0.1.3 has no last usage and no fork state, and its reader did
+// not know the usage of compactions. The file is read once more, with the same
+// keys for the rows that the ledger already has.
+func TestVersion1CheckpointReadsFileAgain(t *testing.T) {
+	meta := `{"timestamp":"2026-09-01T00:00:00Z","type":"session_meta","payload":{"id":"child","forked_from_id":"parent","source":{"subagent":{}}}}` + "\n"
+	start := `{"timestamp":"2026-09-01T00:00:03Z","type":"inter_agent_communication_metadata","payload":{"trigger_turn":true}}` + "\n"
+	compacted := func(id string, input, output int) string {
+		return fmt.Sprintf(`{"timestamp":"2026-09-01T00:00:05Z","type":"compacted","payload":{"latest_token_usage_record":{"response_id":%q,"usage":{"input_tokens":%d,"output_tokens":%d,"total_tokens":%d}}}}`+"\n", id, input, output, input+output)
+	}
+	first := tokenCount(1, 100, 0, 0, 10, 110) + "\n"
+	for name, tc := range map[string]struct{ before, after, want string }{
+		"repeated by a compaction": {first, first + compacted("r1", 100, 10), "[110]"},
+		"inside the fork copy":     {meta + first, meta + first + tokenCount(2, 200, 0, 0, 20, 330) + "\n" + start + tokenCount(4, 300, 0, 0, 30, 660) + "\n", "[330]"},
+		"unchanged file":           {first + compacted("r2", 500, 50), first + compacted("r2", 500, 50), "[110 550]"},
+	} {
+		path := filepath.Join(t.TempDir(), "rollout.jsonl")
+		old := collectAt(t, path, nil, tc.before)
+		cp := *old.Checkpoint
+		cp.State = `{"version":1,"havePrev":true,"input":110,"total":110}`
+		if tc.after == tc.before { // do not write the file again
+			obs, err := Adapter{}.CollectIncremental(context.Background(), adapter.Source{Path: path}, &cp)
+			if err != nil || fmt.Sprint(totals(obs.Events)) != tc.want {
+				t.Fatalf("%s: totals = %v, %v, want %s", name, totals(obs.Events), err, tc.want)
+			}
+			// The new checkpoint closes the file again.
+			obs, err = Adapter{}.CollectIncremental(context.Background(), adapter.Source{Path: path}, obs.Checkpoint)
+			if err != nil || len(obs.Events) != 0 || obs.Checkpoint != nil {
+				t.Errorf("%s: second read = %+v, %v", name, obs, err)
+			}
+			continue
+		}
+		got := collectAt(t, path, &cp, tc.after)
+		if fmt.Sprint(totals(got.Events)) != tc.want {
+			t.Fatalf("%s: totals = %v, want %s", name, totals(got.Events), tc.want)
+		}
+		if name == "repeated by a compaction" && got.Events[0].DedupKey != old.Events[0].DedupKey {
+			t.Errorf("%s: the key changed", name)
+		}
+	}
+}
+
+func TestCumulativeCacheWriteSurvivesCheckpoint(t *testing.T) {
+	record := func(second, input, output int) string {
+		return fmt.Sprintf(`{"timestamp":"2026-09-01T00:00:%02dZ","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":%d,"cache_write_input_tokens":40,"output_tokens":%d,"total_tokens":%d}}}}`, second, input, output, input+output)
+	}
+	got := collectParts(t, []string{record(1, 100, 10)}, []string{record(2, 150, 20)})
+	if len(got) != 2 || got[1].InputTokens != 50 || got[1].CacheCreationTokens != 0 {
+		t.Fatalf("events = %+v", got)
+	}
+}
+
+func TestCompressedNameInUpperCase(t *testing.T) {
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	path := filepath.Join(t.TempDir(), "rollout-1.jsonl.ZST")
+	first := collectAt(t, path, nil, string(enc.EncodeAll([]byte(tokenCount(1, 100, 0, 0, 10, 110)+"\n"), nil)))
+	// Compressed files are always read from the start, also after growth.
+	first.Checkpoint.Offset = 1
+	grown := strings.Repeat(" ", 4<<10) + tokenCount(1, 100, 0, 0, 10, 110) + "\n" + tokenCount(2, 200, 0, 0, 10, 320) + "\n"
+	got := collectAt(t, path, first.Checkpoint, string(enc.EncodeAll([]byte(grown), nil)))
+	if fmt.Sprint(totals(got.Events)) != "[110 210]" || got.Events[0].SessionID != "rollout-1" {
+		t.Fatalf("events = %+v", got.Events)
+	}
+}
