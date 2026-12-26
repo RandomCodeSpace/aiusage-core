@@ -6,6 +6,9 @@
 //
 //	${REASONIX_STATE_HOME:-${REASONIX_HOME:-~/.reasonix}}/stats/YYYY-MM-DD.jsonl
 //
+// Reasonix 2.x can also move its state with [storage] state in config.toml. Both
+// directories are read then, because 1.x ignores that key and shares the home.
+//
 // One append-only JSONL file per writer-local day, one record per completed
 // request. The session transcripts under <root>/projects/**/sessions/ are
 // deliberately NOT read: they carry prompts, reasoning and tool arguments, and
@@ -58,6 +61,11 @@
 // on every pass. The checkpoint is trusted only on pure growth; a shrink or a
 // same-size rewrite re-reads from zero.
 //
+// Growth alone does not prove that. After a move of the state directory, 1.x can
+// start a new daily file at the old path, and that file can be larger than the
+// one that was read. The checkpoint therefore holds a hash of the consumed
+// bytes near the start and the offset. If it differs, the file is read from zero.
+//
 // # Cost: the captured rows are unpriced
 //
 // The captured Ollama rows carry cost_complete=false and
@@ -72,7 +80,7 @@
 //
 // The record shape is content-free by construction — no prompt, no result, no
 // tool input, no cwd, not even a session id — and the decode is an ALLOW-LIST
-// of the seventeen fields below, so a content field added upstream contributes
+// of the eighteen fields below, so a content field added upstream contributes
 // nothing until this package is taught about it on purpose. Every string field
 // read here is an enum or an identifier: a model ref, a surface name ("cli"),
 // a status ("unavailable"), a reason ("no_price"). privacy.no_raw is satisfied
@@ -165,7 +173,8 @@ func (Adapter) Capabilities() model.ToolCapability {
 
 // StatsDir resolves the stats directory for one discovery config, applying the
 // full three-step root resolution. Exported for the CLI's `sources`/`doctor`
-// surfaces, which report where an adapter is looking without collecting.
+// surfaces, which report where an adapter is looking without collecting. It does
+// not follow [storage] state in config.toml; Discover reads that directory too.
 func StatsDir(cfg adapter.DiscoverConfig) string {
 	root := stateRoot(cfg)
 	if root == "" {
@@ -346,35 +355,42 @@ func expandTilde(v, home string) string {
 // hashes of a record's own bytes, so a re-pointed root cannot mint a new
 // identity for a line already stored.
 func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
-	dir := StatsDir(cfg)
-	if dir == "" || !adapter.IsDir(dir) {
-		return nil, nil
-	}
-	entries, err := os.ReadDir(dir) // sorted by name: stable source order
-	if err != nil {
-		return nil, fmt.Errorf("reasonix: read %s: %w", dir, err)
+	dirs := []string{StatsDir(cfg)}
+	if moved := configuredStatsDir(cfg); moved != dirs[0] {
+		dirs = append(dirs, moved)
 	}
 	var srcs []adapter.Source
-	for _, d := range entries {
-		if ctx.Err() != nil {
-			return srcs, ctx.Err()
-		}
-		if !strings.HasSuffix(d.Name(), ".jsonl") {
+	var errs error
+	for _, dir := range dirs {
+		if dir == "" || !adapter.IsDir(dir) {
 			continue
 		}
-		path := filepath.Join(dir, d.Name())
-		if !adapter.WalkEntryIsFile(d, path) {
+		entries, err := os.ReadDir(dir) // sorted by name: stable source order
+		if err != nil {
+			errs = errors.Join(errs, fmt.Errorf("reasonix: read %s: %w", dir, err))
 			continue
 		}
-		srcs = append(srcs, adapter.Source{
-			Tool:  model.ToolReasonix,
-			Class: model.EventLevel,
-			Path:  path,
-			Label: "Reasonix usage: " + path,
-			Meta:  map[string]string{"root": dir, "day": adapter.FileStem(path)},
-		})
+		for _, d := range entries {
+			if ctx.Err() != nil {
+				return srcs, ctx.Err()
+			}
+			if !strings.HasSuffix(d.Name(), ".jsonl") {
+				continue
+			}
+			path := filepath.Join(dir, d.Name())
+			if !adapter.WalkEntryIsFile(d, path) {
+				continue
+			}
+			srcs = append(srcs, adapter.Source{
+				Tool:  model.ToolReasonix,
+				Class: model.EventLevel,
+				Path:  path,
+				Label: "Reasonix usage: " + path,
+				Meta:  map[string]string{"root": dir, "day": adapter.FileStem(path)},
+			})
+		}
 	}
-	return srcs, nil
+	return srcs, errs
 }
 
 // Collect reads one daily ledger in full.
@@ -405,14 +421,20 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 
 	var start int64
 	if cp != nil {
-		if cp.Size == size && cp.MTimeNS == mtimeNS {
+		// An older adapter stored no State. It could have skipped records of a
+		// replaced file, so its checkpoint gives one full read.
+		if cp.Size == size && cp.MTimeNS == mtimeNS && cp.State != "" {
 			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 		}
-		if size > cp.Size && cp.Offset >= 0 && cp.Offset <= size {
-			start = cp.Offset
+		if size > cp.Size && cp.Offset > 0 && cp.Offset <= size && cp.State != "" {
+			state, err := consumedState(f, cp.Offset)
+			if err != nil {
+				return adapter.Observation{}, fmt.Errorf("reasonix: read %s: %w", src.Path, err)
+			}
+			if state == cp.State {
+				start = cp.Offset
+			}
 		}
-	}
-	if start > 0 {
 		if _, err := f.Seek(start, io.SeekStart); err != nil {
 			return adapter.Observation{}, fmt.Errorf("reasonix: seek %s: %w", src.Path, err)
 		}
@@ -470,11 +492,15 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 	if err := ctx.Err(); err != nil {
 		return adapter.Observation{Events: events}, err
 	}
+	state, err := consumedState(f, consumed)
+	if err != nil {
+		return adapter.Observation{Events: events}, fmt.Errorf("reasonix: read %s: %w", src.Path, err)
+	}
 	obs := adapter.Observation{
 		Events: events,
 		Checkpoint: &model.SourceCheckpoint{
 			Tool: model.ToolReasonix, SourcePath: src.Path,
-			Size: size, MTimeNS: mtimeNS, Offset: consumed,
+			Size: size, MTimeNS: mtimeNS, Offset: consumed, State: state,
 		},
 	}
 	if schemaErr != nil {
@@ -488,6 +514,26 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		return obs, fmt.Errorf("reasonix: skipped %d unparseable record(s) in %s", skipped, src.Path)
 	}
 	return obs, nil
+}
+
+// maxStateBytes bounds each of the two parts that consumedState hashes. It holds
+// about ten records, and each record has a nanosecond timestamp.
+const maxStateBytes = 4096
+
+// consumedState identifies the first offset bytes of a ledger for the checkpoint:
+// a hash of their first and last part. It moves the read position of f.
+func consumedState(f io.ReadSeeker, offset int64) (string, error) {
+	sum := sha256.New()
+	size := min(offset, maxStateBytes)
+	for _, from := range []int64{0, offset - size} {
+		if _, err := f.Seek(from, io.SeekStart); err != nil {
+			return "", err
+		}
+		if _, err := io.CopyN(sum, f, size); err != nil {
+			return "", err
+		}
+	}
+	return `{"consumed":"` + hex.EncodeToString(sum.Sum(nil)[:16]) + `"}`, nil
 }
 
 // statsRecord is the ALLOW-LIST of stats fields this adapter reads. Everything
@@ -511,12 +557,13 @@ type statsRecord struct {
 	Model  string `json:"model,omitempty"`  // "<provider>/<model>" ref
 	Source string `json:"source,omitempty"` // surface that spent it: cli, web, acp, ...
 
-	Prompt     int64 `json:"prompt"`               // total input, cache_hit included
-	Completion int64 `json:"completion"`           // total output
-	Reasoning  int64 `json:"reasoning,omitempty"`  // subset of completion
-	CacheHit   int64 `json:"cache_hit,omitempty"`  // cached portion of prompt
-	CacheMiss  int64 `json:"cache_miss,omitempty"` // uncached portion of prompt
-	Total      int64 `json:"total"`                // provider-authoritative total
+	Prompt     int64 `json:"prompt"`                // total input, cache_hit included
+	Completion int64 `json:"completion"`            // total output
+	Reasoning  int64 `json:"reasoning,omitempty"`   // subset of completion
+	CacheHit   int64 `json:"cache_hit,omitempty"`   // cached portion of prompt
+	CacheMiss  int64 `json:"cache_miss,omitempty"`  // uncached portion of prompt
+	CacheWrite int64 `json:"cache_write,omitempty"` // subset of cache_miss written to the cache; since 2.52.0
+	Total      int64 `json:"total"`                 // provider-authoritative total
 	Requests   int64 `json:"requests,omitempty"`
 	Turns      int64 `json:"turns,omitempty"`
 
@@ -568,7 +615,11 @@ func parseRecord(line []byte, mtime time.Time, path string) (model.UsageEvent, b
 	// so deriving keeps the stored components summing to the authoritative
 	// total even on the day the two disagree. cache_miss stays in the audit
 	// payload as the source's own claim.
-	input := prompt - cacheHit
+	//
+	// cache_write is a subset of cache_miss, so it leaves the input column. A
+	// record of a version before 2.52.0 does not have it.
+	cacheWrite := min(adapter.NonNeg(rec.CacheWrite), prompt-cacheHit)
+	input := prompt - cacheHit - cacheWrite
 
 	total := adapter.NonNeg(rec.Total)
 	if total == 0 {
@@ -582,7 +633,7 @@ func parseRecord(line []byte, mtime time.Time, path string) (model.UsageEvent, b
 		if err := json.Unmarshal(line, &fields); err != nil {
 			return model.UsageEvent{}, false, fmt.Errorf("%w: expected stats object", adapter.ErrSourceFormat)
 		}
-		for _, name := range []string{"ts", "model", "source", "prompt", "completion", "reasoning", "cache_hit", "cache_miss", "total", "requests", "turn", "turns", "usage_source", "cost_complete", "cost_estimated", "display_complete", "display_status", "incomplete_reason"} {
+		for _, name := range []string{"ts", "model", "source", "prompt", "completion", "reasoning", "cache_hit", "cache_miss", "cache_write", "total", "requests", "turn", "turns", "usage_source", "cost_complete", "cost_estimated", "display_complete", "display_status", "incomplete_reason"} {
 			if _, present := fields[name]; present {
 				return model.UsageEvent{}, false, nil
 			}
@@ -602,7 +653,7 @@ func parseRecord(line []byte, mtime time.Time, path string) (model.UsageEvent, b
 		EventTime:           eventTime(rec.TS, mtime),
 		InputTokens:         input,
 		OutputTokens:        completion,
-		CacheCreationTokens: 0, // reasonix reports hit/miss only; no explicit write
+		CacheCreationTokens: cacheWrite,
 		CacheReadTokens:     cacheHit,
 		ReasoningTokens:     reasoning,
 		TotalTokens:         total,

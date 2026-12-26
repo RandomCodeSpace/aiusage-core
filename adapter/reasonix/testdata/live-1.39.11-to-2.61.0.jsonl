@@ -1,0 +1,9 @@
+{"ts":"2026-12-26T18:46:03.455753869Z","model":"ollama/deepseek-v4.1-flash:cloud","source":"cli","prompt":4787,"completion":46,"cache_miss":4787,"total":4833,"requests":1,"usage_source":"executor","cost_complete":false,"display_complete":false,"display_status":"unavailable","cost_estimated":true,"incomplete_reason":"no_price"}
+{"ts":"2026-12-26T18:46:04.139736116Z","model":"ollama/deepseek-v4.1-flash:cloud","source":"cli","prompt":4850,"completion":3,"cache_hit":4736,"cache_miss":114,"total":4853,"requests":1,"usage_source":"executor","cost_complete":false,"display_complete":false,"display_status":"unavailable","cost_estimated":true,"incomplete_reason":"no_price"}
+{"ts":"2026-12-26T18:46:04.179956107Z","source":"cli","turn":true}
+{"ts":"2026-12-26T18:46:04.180034537Z","source":"cli","turn":true}
+{"ts":"2026-12-26T18:46:05.17484523Z","model":"ollama/deepseek-v4.1-flash:cloud","source":"cli","prompt":5397,"completion":3,"cache_hit":4736,"cache_miss":661,"total":5400,"requests":1,"usage_source":"executor","cost_complete":false,"display_complete":false,"display_status":"unavailable","cost_estimated":true,"incomplete_reason":"no_price"}
+{"ts":"2026-12-26T18:46:05.204521839Z","source":"cli","turn":true}
+{"ts":"2026-12-26T18:46:05.2046012Z","source":"cli","turn":true}
+{"ts":"2026-12-26T18:46:06.248134741Z","model":"ollama/deepseek-v4.1-flash:cloud","source":"cli","prompt":6529,"completion":3,"cache_hit":5760,"cache_miss":769,"total":6532,"requests":1,"estimated":false,"usage_source":"executor","cost_complete":false,"display_complete":false,"display_status":"unavailable","cost_estimated":true,"incomplete_reason":"no_price"}
+{"ts":"2026-12-26T18:46:06.257431668Z","source":"cli","turn":true}

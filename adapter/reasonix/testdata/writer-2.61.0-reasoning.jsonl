@@ -1,0 +1,2 @@
+{"ts":"2026-12-26T19:21:08.099205931Z","model":"stub/stub-model","source":"cli","prompt":1000,"completion":70,"reasoning":50,"cache_hit":640,"cache_miss":360,"total":1070,"requests":1,"estimated":false,"usage_source":"executor","cost_complete":false,"display_complete":false,"display_status":"unavailable","cost_estimated":true,"incomplete_reason":"no_price"}
+{"ts":"2026-12-26T19:21:08.110386574Z","source":"cli","turn":true}

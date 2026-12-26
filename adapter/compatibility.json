@@ -1838,24 +1838,24 @@
     {
       "tool": "reasonix",
       "harness": "Reasonix",
-      "version": "1.25.3",
-      "captured_at": "2026-09-12T16:14:59.374048Z",
+      "version": "2.61.0",
+      "captured_at": "2026-12-26T18:46:06.257431Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Use temporary REASONIX_HOME and REASONIX_STATE_HOME, the existing configured local Ollama provider, an empty working directory, and disabled tools; run two bounded arithmetic requests as recorded in adapter/reasonix/testdata/live-1.25.3.provenance.md.",
-        "Retain the authoritative daily stats bytes; replay the first prefix, repeat, append the actual second request, and verify exact fields, keys and unchanged source bytes.",
-        "Verify current timestamps/unknown records, legitimate optional fields and partial EOF; TestVersionedWriterReasoningMapping is a labeled constructed edge tied to the exact native revision."
+        "Install reasonix@2.61.0 and reasonix@1.39.11 (dist-tag legacy-v1) from npm into temporary folders. Use an empty environment and a temporary HOME whose .reasonix/config.toml names the local Ollama as an openai provider with a dummy key. Run `reasonix run` with one read of a sample file, then `reasonix run -c`, as recorded in adapter/reasonix/testdata/live-2.61.0.provenance.md. Then run 2.61.0 in a copy of the 1.39.11 home.",
+        "Keep the daily stats bytes. Replay the first state, repeat, append the actual growth and repeat. Compare each request with the token log of a proxy in front of Ollama.",
+        "Verify the cache_write subset of 2.52.0 and later with TestWriter2610CacheWriteIsNotPlainInput; the real writer made that file, but a local stub sent its counters. Verify a ledger moved with [storage] state in config.toml with TestDiscoverFollowsConfiguredStateDir."
       ],
-      "sanitization": "The 638-byte fixture is byte-identical to the authoritative content-free stats ledger. SHA256 c51bddc7d700c739b25f586957e900d4bf3309ba045f60bdb0484256b407a3c2. Exact writer revision, source references, CLI hash and before/after times are in adapter/reasonix/testdata/live-1.25.3.provenance.md. No observed nonzero reasoning: exact writer plus constructed test proves its mapping. The fixture proves the captured unpriced token-ledger contract. Optional currency-qualified amounts supported by the writer remain unmapped; no priced-row monetary equivalence is claimed. This report-only observation adds no new readiness criterion beyond #83, which requires positive usage here and positive vendor cost only for Crush.",
+      "sanitization": "The fixtures are byte-identical to the content-free stats ledgers. SHA256 7dc89edbf1bfd66014d2089bde168fd06cf29b0a45a76b9adf5af249c6c1c378 (2.61.0) and 2cca8bdda91ac4cdfb220d2b51a5a3246a3c4c549094ee4eb22d0d55a9b5f781 (1.39.11 continued by 2.61.0). Binary hashes, revisions and the proxy comparison are in adapter/reasonix/testdata/live-2.61.0.provenance.md. Live reasoning is absent: Ollama reports no count. The reasoning flag rests on the real 2.61.0 writer with counters of a local stub: adapter/reasonix/testdata/writer-2.61.0-reasoning.jsonl, test TestWriter2610ReasoningIsInsideOutput (reasoning 50 inside output 70, total 1070). No live cache write was seen; writer-2.61.0-cache-write.jsonl covers it in the same way. Optional cost amounts of the writer remain unmapped.",
       "surfaces": [
         {
           "name": "daily stats ledger JSONL",
           "origin": "live",
-          "fixture": "adapter/reasonix/testdata/live-1.25.3.jsonl",
+          "fixture": "adapter/reasonix/testdata/live-2.61.0.jsonl",
           "package": "./adapter/reasonix",
-          "oracle": "TestLive1253LedgerPrefixReplayAndAppend",
+          "oracle": "TestLive2610LedgerReplayAndGrowth",
           "discriminator": "current accounting record marked by usage_source or explicit cost/display completeness; legacy unmarked rows retain fallback",
           "required_anchors": [
             "ts"
@@ -1867,6 +1867,25 @@
             "unattributed_activity": false,
             "turn_context": false,
             "reasoning": true
+          }
+        },
+        {
+          "name": "daily stats ledger JSONL written by 1.39.11 and continued by 2.61.0",
+          "origin": "live",
+          "fixture": "adapter/reasonix/testdata/live-1.39.11-to-2.61.0.jsonl",
+          "package": "./adapter/reasonix",
+          "oracle": "TestLive13911LedgerContinuedBy2610",
+          "discriminator": "1.x and 2.x append to one ledger; records of 2.52.0 and later also carry estimated",
+          "required_anchors": [
+            "ts"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
           }
         }
       ],

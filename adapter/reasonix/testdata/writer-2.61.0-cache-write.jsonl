@@ -1,0 +1,4 @@
+{"ts":"2026-12-26T18:46:23.945170753Z","model":"mock-anthropic/mock-model","source":"cli","prompt":2400,"completion":7,"cache_hit":300,"cache_miss":2100,"cache_write":2000,"total":2407,"requests":1,"estimated":false,"usage_source":"executor","cost_complete":false,"display_complete":false,"display_status":"unavailable","cost_estimated":true,"incomplete_reason":"no_price"}
+{"ts":"2026-12-26T18:46:23.963293806Z","source":"cli","turn":true}
+{"ts":"2026-12-26T18:46:24.138250625Z","model":"mock-openai/mock-model","source":"cli","prompt":1000,"completion":70,"reasoning":50,"cache_hit":640,"cache_miss":360,"total":1070,"requests":1,"estimated":false,"usage_source":"executor","cost_complete":false,"display_complete":false,"display_status":"unavailable","cost_estimated":true,"incomplete_reason":"no_price"}
+{"ts":"2026-12-26T18:46:24.155038818Z","source":"cli","turn":true}
