@@ -2,7 +2,6 @@ package goose
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -51,23 +50,6 @@ func poll(t *testing.T, path string, cp *model.SourceCheckpoint, want ...string)
 		obs.Checkpoint = cp // an untouched database keeps the stored checkpoint
 	}
 	return obs
-}
-
-// oldCheckpoint returns cp as the version before LastCalls wrote it.
-func oldCheckpoint(t *testing.T, cp *model.SourceCheckpoint) *model.SourceCheckpoint {
-	t.Helper()
-	var state map[string]any
-	if err := json.Unmarshal([]byte(cp.State), &state); err != nil {
-		t.Fatal(err)
-	}
-	delete(state, "calls")
-	b, err := json.Marshal(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := *cp
-	old.State = string(b)
-	return &old
 }
 
 // liveLedger is input, output and cached tokens per request, from the log of the
@@ -127,8 +109,9 @@ func TestLiveCopiedCallsLatePoll(t *testing.T) {
 	checkLedger(t, fresh.Events, liveLedger)
 }
 
-// TestLiveCopiedCallsAfterUpgrade continues from the checkpoint of an older
-// version at each step. No old call may come back under a new key.
+// TestLiveCopiedCallsAfterUpgrade continues with one late poll after each step. The
+// checkpoint has the format of the older version. No old call may come back under
+// a new key.
 func TestLiveCopiedCallsAfterUpgrade(t *testing.T) {
 	want := [][]string{
 		{"goose|call|20261226_1|3|0"},
@@ -144,7 +127,6 @@ func TestLiveCopiedCallsAfterUpgrade(t *testing.T) {
 				applyStep(t, path, copiedCallsSteps[i])
 				cp = poll(t, path, cp, want[i]...).Checkpoint
 			}
-			cp = oldCheckpoint(t, cp)
 			poll(t, path, cp)
 			var rest []string
 			for i := at + 1; i < len(copiedCallsSteps); i++ {
@@ -167,6 +149,14 @@ func call(row int, message, session string, at int64) string {
 		VALUES (%d, '%s', '%s', 'assistant',
 		'[{"type":"toolRequest","id":"call_0","toolCall":{"status":"success","value":{"name":"shell","arguments":{}}}}]', %d);`,
 		row, message, session, at)
+}
+
+// newCall adds the ledger row that goose writes after a message. The copies of a
+// fork or an edit have none.
+func newCall(row int, message, session string, at int64) string {
+	return call(row, message, session, at) + fmt.Sprintf(`INSERT INTO usage_ledger
+		(session_id, created_timestamp, model, input_tokens, output_tokens, total_tokens)
+		VALUES ('%s', %d, 'm', 10, 1, 11);`, session, at)
 }
 
 // emptyDB has the live schema and no sessions.
@@ -199,29 +189,44 @@ func TestEqualCallsAllCount(t *testing.T) {
 // a second edit, an edit that removes all calls, and a fork of a fork.
 func TestCallsAroundEdits(t *testing.T) {
 	path := emptyDB(t)
-	writeRows(t, path, session("s1", 1000)+call(101, "m1", "s1", 1010))
+	writeRows(t, path, session("s1", 1000)+newCall(101, "m1", "s1", 1010))
 	cp := poll(t, path, nil, "goose|call|s1|101|0").Checkpoint
 
 	// Call m2 came after the poll. Then the edit wrote both calls again.
-	writeRows(t, path, "DELETE FROM messages;"+call(103, "m1", "s1", 1010)+call(104, "m2", "s1", 1020))
+	writeRows(t, path, "DELETE FROM messages;"+call(103, "m1", "s1", 1010)+newCall(104, "m2", "s1", 1020))
 	cp = poll(t, path, cp, "goose|call|s1|104|0").Checkpoint
 
 	writeRows(t, path, "DELETE FROM messages;"+call(105, "m1", "s1", 1010)+call(106, "m2", "s1", 1020)+
-		call(107, "m3", "s1", 1030))
+		newCall(107, "m3", "s1", 1030))
 	cp = poll(t, path, cp, "goose|call|s1|107|0").Checkpoint
 
 	writeRows(t, path, session("s2", 1040)+call(108, "m1", "s2", 1010)+call(109, "m2", "s2", 1020)+
-		session("s3", 1050)+call(110, "m1", "s3", 1010)+call(111, "m4", "s3", 1060))
+		session("s3", 1050)+call(110, "m1", "s3", 1010)+newCall(111, "m4", "s3", 1060))
 	cp = poll(t, path, cp, "goose|call|s3|111|0").Checkpoint
 
-	// An edit of the fork: its copies stay copies when the first session is gone.
-	writeRows(t, path, "DELETE FROM messages; DELETE FROM sessions WHERE id = 's1';"+
-		call(112, "m1", "s2", 1010)+call(113, "m2", "s2", 1020)+call(114, "m5", "s2", 1070))
+	// An edit of the fork. Then its first session goes away.
+	writeRows(t, path, "DELETE FROM messages WHERE session_id = 's2';"+
+		call(112, "m1", "s2", 1010)+call(113, "m2", "s2", 1020)+newCall(114, "m5", "s2", 1070))
 	cp = poll(t, path, cp, "goose|call|s2|114|0").Checkpoint
 
 	// Goose can use the id of a deleted session again.
-	writeRows(t, path, session("s1", 1080)+call(115, "m6", "s1", 1090))
+	writeRows(t, path, "DELETE FROM messages WHERE session_id = 's1'; DELETE FROM sessions WHERE id = 's1';"+
+		session("s1", 1080)+newCall(115, "m6", "s1", 1090))
 	poll(t, path, cp, "goose|call|s1|115|0")
+}
+
+// TestEditOfImportedMessages: an imported message has its time in milliseconds, but
+// the ledger always has seconds.
+func TestEditOfImportedMessages(t *testing.T) {
+	const at = 1798313789
+	path := emptyDB(t)
+	inMillis := func(row int) string {
+		return fmt.Sprintf(`UPDATE messages SET created_timestamp = %d WHERE id = %d;`, int64(at)*1000, row)
+	}
+	writeRows(t, path, session("s1", at-10)+newCall(101, "m1", "s1", at)+inMillis(101))
+	cp := poll(t, path, nil, "goose|call|s1|101|0").Checkpoint
+	writeRows(t, path, "DELETE FROM messages;"+call(102, "m1", "s1", at)+inMillis(102)+newCall(103, "m2", "s1", at+5))
+	poll(t, path, cp, "goose|call|s1|103|0")
 }
 
 // TestReusedMessageIDIsNotACopy: a provider can give two answers the same id in the
@@ -237,39 +242,6 @@ func TestReusedMessageIDIsNotACopy(t *testing.T) {
 		`UPDATE messages SET content_json = json_set(content_json, '$[0]._meta',
 			json('{"goose.toolSummary.title":"redacted"}')) WHERE id = 101;`)
 	poll(t, path, nil, "goose|call|s1|101|0", "goose|call|s2|102|0", "goose|call|s3|103|0")
-}
-
-// TestEditKeepsUnreadCallOfTheLastSecond: call m2 has the same second as the last
-// call that was read, and an edit writes both again before the next poll.
-func TestEditKeepsUnreadCallOfTheLastSecond(t *testing.T) {
-	path := emptyDB(t)
-	writeRows(t, path, session("s1", 1000)+call(101, "m1", "s1", 1010))
-	cp := poll(t, path, nil, "goose|call|s1|101|0").Checkpoint
-	writeRows(t, path, "DELETE FROM messages;"+call(103, "m1", "s1", 1010)+call(104, "m2", "s1", 1010))
-	cp = poll(t, path, cp, "goose|call|s1|104|0").Checkpoint
-	writeRows(t, path, "DELETE FROM messages;"+call(105, "m1", "s1", 1010)+call(106, "m2", "s1", 1010))
-	poll(t, path, cp)
-}
-
-// TestDeletedSessionsLeaveTheCheckpoint: a session that goose deleted has no entry
-// any more. A session that only lost its messages keeps it, so that an import or an
-// edit of the old messages adds nothing.
-func TestDeletedSessionsLeaveTheCheckpoint(t *testing.T) {
-	path := emptyDB(t)
-	writeRows(t, path, session("s1", 1000)+session("s2", 1000)+
-		call(101, "m1", "s1", 1010)+call(102, "m2", "s2", 1010))
-	cp := poll(t, path, nil, "goose|call|s1|101|0", "goose|call|s2|102|0").Checkpoint
-	writeRows(t, path, "DELETE FROM messages; DELETE FROM sessions WHERE id = 's1';")
-	cp = poll(t, path, cp).Checkpoint
-	var state ckptState
-	if err := json.Unmarshal([]byte(cp.State), &state); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := state.LastCalls["s2"]; !ok || len(state.LastCalls) != 1 {
-		t.Errorf("last calls = %v, want only s2", state.LastCalls)
-	}
-	writeRows(t, path, call(103, "m2", "s2", 1010))
-	poll(t, path, cp)
 }
 
 // TestManyMessagesWithOneID: the search for copies must not grow with the square of

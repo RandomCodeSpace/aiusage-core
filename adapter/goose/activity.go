@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -38,12 +37,10 @@ import (
 //     originalsQuery). The message id alone is not enough, because a provider can
 //     use a short one ("chatcmpl-543") again.
 //   - A REWRITE of one session (`--edit`, and compaction in goose 1.46) deletes
-//     all its rows and inserts them again. The `rewritten` column finds this: the
-//     session has no row at or below the watermark. The old rows are gone, so the
-//     checkpoint keeps the last second with calls that was read per session, and
-//     the ids of its messages (see lastCall). Calls up to there are not read
-//     again. add_message never stores a message before an older one, so a later
-//     call has no earlier time.
+//     all its rows and inserts them again. The `known` column finds this: the
+//     session has no row at or below the watermark, and the message is not newer
+//     than the last usage_ledger row that was read. Goose writes a ledger row
+//     after the message that it belongs to, so that message was read too.
 //
 // Goose does not copy or change usage_ledger rows in these cases.
 //
@@ -77,19 +74,23 @@ import (
 //     adapter learns to attribute.
 const activityQuery = `SELECT m.id, m.message_id, m.session_id, m.created_timestamp,
 	m.content_json, s.working_dir,
-	NOT EXISTS (SELECT 1 FROM messages p
-		WHERE p.session_id = m.session_id AND p.id <= ?1) AS rewritten,
+	NOT EXISTS (SELECT 1 FROM messages p WHERE p.session_id = m.session_id AND p.id <= ?1)
+		AND ` + messageSecond + ` <= COALESCE((SELECT l.created_timestamp FROM usage_ledger l
+			WHERE l.session_id = m.session_id AND l.id <= ?2 ORDER BY l.id DESC LIMIT 1), 0) AS known,
 	COALESCE(m.message_id != '' AND ` + notNewer + `, 0) AS early
 	FROM messages m
 	LEFT JOIN sessions s ON s.id = m.session_id
 	WHERE m.id > ?1 AND m.role = 'assistant'
 	ORDER BY m.id`
 
+// messageSecond is the time of a message. Messages store Unix seconds or, after an
+// import, milliseconds.
+const messageSecond = `CASE WHEN m.created_timestamp > 10000000000
+	THEN m.created_timestamp / 1000 ELSE m.created_timestamp END`
+
 // notNewer is true for a message that is not newer than its session, as all
-// messages of a new fork are. Sessions store text, messages Unix seconds or, after
-// an import, milliseconds.
-const notNewer = `CASE WHEN m.created_timestamp > 10000000000
-	THEN m.created_timestamp / 1000 ELSE m.created_timestamp END
+// messages of a new fork are. Sessions store text.
+const notNewer = messageSecond + `
 	<= CAST(strftime('%s', s.created_at) AS INTEGER)`
 
 // originalsQuery reads all messages with calls that share a message id with an
@@ -171,86 +172,6 @@ func originals(ctx context.Context, db *sql.DB, watermark int64) (map[copyKey]st
 	return sessions, rows.Err()
 }
 
-// lastCall is the last second with calls that was read from a session. Messages
-// holds the ids of the messages with calls at that second. It is nil when an older
-// version read them: then all calls of that second count as read.
-type lastCall struct {
-	TS       int64           `json:"ts"`
-	Messages map[string]bool `json:"messages,omitempty"`
-}
-
-// covers reports whether a message with calls was read.
-func (l lastCall) covers(createdTS int64, messageID string) bool {
-	return createdTS < l.TS || createdTS == l.TS && (l.Messages == nil || l.Messages[messageID])
-}
-
-// add returns l with one more message. It changes l.Messages in place.
-func (l lastCall) add(createdTS int64, messageID string) lastCall {
-	switch {
-	case createdTS > l.TS:
-		return lastCall{TS: createdTS, Messages: map[string]bool{messageID: true}}
-	case createdTS == l.TS && l.Messages != nil:
-		l.Messages[messageID] = true
-	}
-	return l
-}
-
-// lastCallsQuery finds the time of the last call per session that an older
-// version of this adapter read, because its checkpoint holds only the watermark.
-// A session that goose rewrote after that read has no message row left at or
-// below the watermark. Its ledger rows remain, and goose writes a ledger row
-// after the message that it belongs to, so the last one that was read gives the
-// time.
-const lastCallsQuery = `SELECT session_id, MAX(created_timestamp) FROM messages
-	WHERE id <= ?1 AND role = 'assistant' AND content_json LIKE '%oolRequest"%'
-	GROUP BY session_id
-	UNION ALL
-	SELECT l.session_id, MAX(l.created_timestamp) FROM usage_ledger l
-	WHERE l.id <= ?2 AND NOT EXISTS (SELECT 1 FROM messages m
-		WHERE m.session_id = l.session_id AND m.id <= ?1)
-	GROUP BY l.session_id`
-
-// lastCalls runs lastCallsQuery for an old checkpoint.
-func lastCalls(ctx context.Context, db *sql.DB, msgMark, usageMark int64) (map[string]lastCall, error) {
-	rows, err := db.QueryContext(ctx, lastCallsQuery, msgMark, usageMark)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	last := make(map[string]lastCall)
-	for rows.Next() {
-		var session string
-		var ts int64
-		if err := rows.Scan(&session, &ts); err != nil {
-			return nil, err
-		}
-		last[session] = lastCall{TS: ts}
-	}
-	return last, rows.Err()
-}
-
-// dropDeleted removes the sessions that goose deleted.
-func dropDeleted(ctx context.Context, db *sql.DB, last map[string]lastCall) error {
-	rows, err := db.QueryContext(ctx, `SELECT id FROM sessions`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	live := make(map[string]bool)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return err
-		}
-		live[id] = true
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	maps.DeleteFunc(last, func(id string, _ lastCall) bool { return !live[id] })
-	return nil
-}
-
 // contentBlock is the ALLOW-LIST decode of one block of messages.content_json.
 // It is names, counts and the request id (see copyKey) only, enforced by the
 // shape rather than by a filter: there is no field for a tool's `arguments`, none for a text block's `text`,
@@ -295,27 +216,13 @@ type blockMeta struct {
 // must never cost a cycle its usage events, so a failure here is reported by
 // holding the checkpoint back rather than by failing the source.
 //
-// last holds the last calls read per session. The returned map also covers the
-// calls of this read, with the copies that it did not emit. A nil
-// last with a watermark comes from an older version of this adapter; only then
-// is usageMark, the ledger watermark before this pass, needed.
-func collectActivity(ctx context.Context, db *sql.DB, path string, watermark, usageMark int64, last map[string]lastCall) ([]model.ActivityEvent, int64, map[string]lastCall, bool) {
-	if last == nil && watermark > 0 {
-		var err error
-		if last, err = lastCalls(ctx, db, watermark, usageMark); err != nil {
-			return nil, watermark, nil, false
-		}
-	}
-	rows, err := db.QueryContext(ctx, activityQuery, watermark)
+// usageMark is the ledger watermark before this pass.
+func collectActivity(ctx context.Context, db *sql.DB, path string, watermark, usageMark int64) ([]model.ActivityEvent, int64, bool) {
+	rows, err := db.QueryContext(ctx, activityQuery, watermark, usageMark)
 	if err != nil {
-		return nil, watermark, last, false
+		return nil, watermark, false
 	}
 	defer rows.Close()
-
-	next := make(map[string]lastCall, len(last))
-	for id, l := range last {
-		next[id] = lastCall{TS: l.TS, Messages: maps.Clone(l.Messages)}
-	}
 
 	type found struct {
 		calls []model.ActivityEvent
@@ -330,7 +237,7 @@ func collectActivity(ctx context.Context, db *sql.DB, path string, watermark, us
 	)
 	for rows.Next() {
 		if ctx.Err() != nil {
-			return nil, watermark, last, false
+			return nil, watermark, false
 		}
 		var (
 			rowID      int64
@@ -339,26 +246,23 @@ func collectActivity(ctx context.Context, db *sql.DB, path string, watermark, us
 			createdTS  int64
 			content    sql.NullString
 			workingDir sql.NullString
-			rewritten  bool
+			known      bool
 			early      bool
 		)
-		if err := rows.Scan(&rowID, &messageID, &sessionID, &createdTS, &content, &workingDir, &rewritten, &early); err != nil {
+		if err := rows.Scan(&rowID, &messageID, &sessionID, &createdTS, &content, &workingDir, &known, &early); err != nil {
 			clean = false
 			continue
 		}
-		if content.Valid && content.String != "" {
+		if !known && content.Valid && content.String != "" {
 			f := found{early: early, calls: messageCalls(
 				[]byte(content.String), rowID, messageID.String, sessionID,
 				createdTS, strings.TrimSpace(workingDir.String), path)}
 			if len(f.calls) > 0 {
-				next[sessionID] = next[sessionID].add(createdTS, messageID.String)
-				if !rewritten || !last[sessionID].covers(createdTS, messageID.String) {
-					if early {
-						anyEarly = true
-						f.key = copyKey{messageID.String, createdTS, requestKey([]byte(content.String))}
-					}
-					messages = append(messages, f)
+				if early {
+					anyEarly = true
+					f.key = copyKey{messageID.String, createdTS, requestKey([]byte(content.String))}
 				}
+				messages = append(messages, f)
 			}
 		}
 		if clean {
@@ -366,14 +270,14 @@ func collectActivity(ctx context.Context, db *sql.DB, path string, watermark, us
 		}
 	}
 	if rows.Err() != nil || !clean {
-		return nil, watermark, last, false
+		return nil, watermark, false
 	}
 	rows.Close() // the database has one connection
 
 	var oldest map[copyKey]string
 	if anyEarly {
 		if oldest, err = originals(ctx, db, watermark); err != nil {
-			return nil, watermark, last, false
+			return nil, watermark, false
 		}
 	}
 	var calls []model.ActivityEvent
@@ -383,10 +287,7 @@ func collectActivity(ctx context.Context, db *sql.DB, path string, watermark, us
 		}
 		calls = append(calls, f.calls...)
 	}
-	if err := dropDeleted(ctx, db, next); err != nil {
-		return nil, watermark, last, false
-	}
-	return calls, consumed, next, true
+	return calls, consumed, true
 }
 
 // messageCalls turns one assistant message's content into activity rows.
