@@ -17,15 +17,16 @@ and binary release workflows were not copied. The build-excluded
 `pricing/gensnapshot.go` maintenance tool stays with the snapshots it generates.
 New files provide embedding documentation, a package example, and library CI.
 
-The module retains the original Go 1.25.13 minimum and dependency versions.
-Its direct dependencies are `github.com/klauspost/compress v1.19.2` for DSH
+The Go minimum follows [COMPATIBILITY.md](COMPATIBILITY.md#go-and-platforms).
+Its direct dependencies are `github.com/klauspost/compress v1.20.2` for DSH
 zstd logs and `modernc.org/sqlite v1.50.1` for source databases and the ledger.
 Their imported code uses BSD-3-Clause licenses compatible with this MIT
-library. Both projects have maintained upstream releases. An OSV query for
-each exact module version returned no advisories on 2026-10-03. This check
+library. Both projects have maintained upstream releases. `v1.20.2` replaces
+`v1.19.2`, which has the known vulnerability GO-2026-6865. OSV queries for
+these exact module versions returned no advisories on 2026-12-26. This check
 covered those two direct dependencies, not a full transitive audit.
 
 Sources for the dependency check are the
-[compress release](https://github.com/klauspost/compress/releases/tag/v1.19.2),
+[compress release](https://github.com/klauspost/compress/releases/tag/v1.20.2),
 [SQLite project](https://github.com/modernc-org/sqlite), their versioned module
 license files, and the [OSV API](https://api.osv.dev/v1/query).

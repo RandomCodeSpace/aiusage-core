@@ -14,7 +14,7 @@ The library contains the shared collection packages extracted from
 dashboard, application CLI, or service supervisor. See [SOURCE.md](SOURCE.md)
 for the source commit, license, and extraction boundary.
 
-Requires Go 1.25.13 or later. SQLite and zstd are pure Go, so builds work with
+Requires Go 1.26.12 or later. SQLite and zstd are pure Go, so builds work with
 `CGO_ENABLED=0`.
 
 Linux and macOS are supported. See the

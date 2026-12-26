@@ -6,9 +6,10 @@ executable or TUI dependency is required.
 
 ## Go and platforms
 
-The minimum Go version is declared in [go.mod](go.mod), currently 1.25.13.
-[.go-version](.go-version) pins the current integration toolchain, 1.26.6,
-matching UAM. These are deliberate test versions, not floating aliases for the
+The minimum Go version is declared in [go.mod](go.mod), currently 1.26.12.
+[.go-version](.go-version) pins the current integration toolchain, also 1.26.12.
+It is the lowest version without a known vulnerability in the code that this
+library calls. These are deliberate test versions, not floating aliases for the
 latest Go release. Normal builds use `CGO_ENABLED=0`. Only the race-detector
 job enables CGO and requires a C compiler.
 

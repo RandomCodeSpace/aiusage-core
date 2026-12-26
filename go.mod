@@ -1,9 +1,9 @@
 module github.com/RandomCodeSpace/aiusage-core
 
-go 1.25.13
+go 1.26.12
 
 require (
-	github.com/klauspost/compress v1.19.2
+	github.com/klauspost/compress v1.20.2
 	modernc.org/sqlite v1.50.1
 )
 

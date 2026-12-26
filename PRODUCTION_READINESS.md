@@ -130,9 +130,9 @@ are recorded separately in the release notes at publication.
 Use these scoped checks when the corresponding code changes:
 
 ```sh
-GOTOOLCHAIN=go1.26.6 CGO_ENABLED=0 go test ./collect ./pricing ./store ./adapter/codex ./adapter/claudecode -count=1
-GOTOOLCHAIN=go1.26.6 CGO_ENABLED=0 bash scripts/check-api.sh
-GOTOOLCHAIN=go1.26.6 CGO_ENABLED=0 govulncheck ./collect ./pricing ./store ./adapter/codex ./adapter/claudecode
+GOTOOLCHAIN=go1.26.12 CGO_ENABLED=0 go test ./collect ./pricing ./store ./adapter/codex ./adapter/claudecode -count=1
+GOTOOLCHAIN=go1.26.12 CGO_ENABLED=0 bash scripts/check-api.sh
+GOTOOLCHAIN=go1.26.12 CGO_ENABLED=0 govulncheck ./collect ./pricing ./store ./adapter/codex ./adapter/claudecode
 actionlint .github/workflows/ci.yml
 ```
 
