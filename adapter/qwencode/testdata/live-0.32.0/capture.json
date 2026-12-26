@@ -1,0 +1,22 @@
+{
+  "writer_version": "0.32.0",
+  "capture_platform": "linux/x86_64",
+  "transport": "openai-compatible, local model server",
+  "ledger_schema_version": 1,
+  "entry_sha256": "a1b15a63742abe4ea7191520472e18cce9128e5297a8789a213b49fcc65a0354",
+  "recipe": "Two noninteractive runs in an empty home. The first reads one small file. The second resumes the session and starts one Explore subagent. A third run in another home names an unknown model and gives the error ledger.",
+  "sanitization": "None needed. The ledgers hold only counters, times, random IDs and model names; the files are byte copies.",
+  "captures": [
+    {"fixture": "before.jsonl", "ended_utc": "2026-12-26T18:53:14.420Z", "source_records": 3, "source_sha256": "bd42f1f1b965d7622cbc18173127da93fff01c93662018b3b3f22cdf67334cfc"},
+    {"fixture": "after.jsonl", "ended_utc": "2026-12-26T18:53:27.812Z", "source_records": 9, "source_sha256": "1f256548aff316ab7a7ae0083b52ac0d3cfdaa17be3162b148997cb7dd9b3be8"},
+    {"fixture": "api-errors.jsonl", "ended_utc": "2026-12-26T18:54:13.024Z", "source_records": 1, "source_sha256": "ab561e8fa55d303686a8586f87a4c4076c9a24e418a05780ef23902b896c51ff"}
+  ],
+  "server_counters": {
+    "columns": ["prompt_tokens", "cached_tokens", "completion_tokens", "total_tokens"],
+    "requests": [[7744, 512, 130, 7874], [7891, 7680, 4, 7895], [1384, 0, 67, 1451], [9286, 1408, 70, 9356], [11757, 9216, 152, 11909], [6313, 0, 114, 6427], [6444, 6272, 4, 6448], [11923, 11648, 4, 11927], [1397, 1280, 60, 1457]]
+  },
+  "reasoning": "The server reports no reasoning count. The writer estimates thoughtsTokens from the reasoning text and limits it to completion_tokens, so it is a part of outputTokens.",
+  "writer_changes": {
+    "0.28.6": "side queries of the harness are recorded too; records have an executionId"
+  }
+}

@@ -1,0 +1,176 @@
+{
+  "schema": "crush-live-capture-v2",
+  "version": "crush version v1.2.1",
+  "source_revision": "1cda8eb5cab02556d0dc93ea99e9fe42c57a5288",
+  "goos": "linux",
+  "goarch": "amd64",
+  "release_archive_sha256": "08ce8cb885c354d0a6585b48e6cfc188229b192efe31547581cd55a3827908f3",
+  "binary_sha256": "3e5fab3bc20d5ef9cfc0e398e1bf0b4090a0e3f904fce9206420337355e8e6b8",
+  "started_at": "2026-12-26T18:47:04Z",
+  "first_finished_at": "2026-12-26T18:47:07Z",
+  "second_started_at": "2026-12-26T18:47:14Z",
+  "finished_at": "2026-12-26T18:47:17Z",
+  "provider": "ollama-cloud",
+  "model": "glm-5.3-flash:cloud",
+  "prompt": "redacted: one view tool call on a small file, then a one-word answer",
+  "second_prompt": "redacted: one agent tool call with a one-word task, then a one-word answer",
+  "pricing_url": "https://ollama.com/pricing",
+  "pricing_verified_at": "2026-12-26T18:44:58Z",
+  "pricing_page_sha256": "67429dae8607e05ab279dc2fd31a29d9f65d95b9f6d716f6057e5900e798d5d6",
+  "pricing_usd_per_million_tokens": {
+    "input": 0.15,
+    "cached_input": 0.03,
+    "output": 0.5
+  },
+  "pricing_semantics": "Crush calculates the session cost from the configured published rates. This is not an account invoice.",
+  "cache_rate_mapping": "Crush 1.x reads pricing.cache_hit for cached input and pricing.cache_create for cache writes. It still accepts the old cost_per_1m_* names. Ollama publishes no rate for cache writes, so cache_create is 0. The capture has no cache writes.",
+  "config": {
+    "models": {
+      "large": {
+        "provider": "ollama-cloud",
+        "model": "glm-5.3-flash:cloud",
+        "max_tokens": 1024
+      },
+      "small": {
+        "provider": "ollama-cloud",
+        "model": "glm-5.3-flash:cloud",
+        "max_tokens": 256
+      }
+    },
+    "providers": {
+      "ollama-cloud": {
+        "type": "openai-compat",
+        "base_url": "http://127.0.0.1:18894/v1",
+        "api_key": "ollama",
+        "discover_models": false,
+        "models": [
+          {
+            "id": "glm-5.3-flash:cloud",
+            "name": "Ollama Cloud GLM 5.3 Flash",
+            "pricing": {
+              "input": 0.15,
+              "output": 0.5,
+              "cache_create": 0,
+              "cache_hit": 0.03
+            },
+            "context_window": 131072,
+            "default_max_tokens": 1024
+          }
+        ]
+      }
+    },
+    "options": {
+      "disable_default_providers": true,
+      "disable_provider_auto_update": true,
+      "disable_metrics": true,
+      "disable_auto_summarize": true,
+      "auto_lsp": false,
+      "context_paths": [],
+      "global_context_paths": [],
+      "skills_paths": [],
+      "disabled_tools": [
+        "agentic_fetch",
+        "bash",
+        "crush_info",
+        "crush_logs",
+        "download",
+        "edit",
+        "fetch",
+        "glob",
+        "grep",
+        "job_kill",
+        "job_output",
+        "list_mcp_resources",
+        "ls",
+        "multiedit",
+        "parallel",
+        "question",
+        "read_mcp_resource",
+        "sourcegraph",
+        "todos",
+        "web_fetch",
+        "web_search",
+        "write"
+      ],
+      "notifications": "disabled"
+    }
+  },
+  "recipe": [
+    "Install the release archive of the official GitHub project into a new directory.",
+    "Use an empty HOME and separate CRUSH_GLOBAL_CONFIG, CRUSH_GLOBAL_DATA and CRUSH_CACHE_DIR directories. Set CRUSH_CLIENT_SERVER=0, CRUSH_DISABLE_DEFAULT_PROVIDERS=1 and CRUSH_DISABLE_PROVIDER_AUTO_UPDATE=1.",
+    "Write config to crush.json. The base URL is a local proxy in front of the local Ollama. The proxy logs only the token counters. The API key is a dummy value.",
+    "Run crush run --quiet --cwd <project> with prompt, then crush run --quiet --continue --cwd <project> with second_prompt. Each command has a time limit of 120 seconds and ended with exit code 0.",
+    "After each command, copy <project>/.crush/crush.db through SQLite read-only Connection.backup."
+  ],
+  "requests": {
+    "first": [
+      {
+        "kind": "title, stopped at the output limit",
+        "input_with_cached": 159,
+        "cached": 0,
+        "output": 40,
+        "in_session_cost": false
+      },
+      {
+        "kind": "title retry, stopped at the output limit",
+        "input_with_cached": 159,
+        "cached": 0,
+        "output": 40,
+        "in_session_cost": false
+      },
+      {
+        "kind": "main",
+        "input_with_cached": 2189,
+        "cached": 0,
+        "output": 214,
+        "in_session_cost": true
+      },
+      {
+        "kind": "main",
+        "input_with_cached": 2426,
+        "cached": 2048,
+        "output": 3,
+        "in_session_cost": true
+      }
+    ],
+    "second": [
+      {
+        "kind": "main",
+        "input_with_cached": 2461,
+        "cached": 2176,
+        "output": 56,
+        "in_session_cost": true
+      },
+      {
+        "kind": "subagent",
+        "input_with_cached": 564,
+        "cached": 0,
+        "output": 3,
+        "in_session_cost": true
+      },
+      {
+        "kind": "main",
+        "input_with_cached": 2522,
+        "cached": 2304,
+        "output": 3,
+        "in_session_cost": true
+      }
+    ]
+  },
+  "request_check": "The rates multiplied by the requests with in_session_cost true give 554.99 and 325.45 micro-USD. This is exactly the stored cost. Crush does not add the cost of a title request that stops at the output limit (generateTitle in internal/agent/agent.go), here 87.70 micro-USD.",
+  "snapshots": {
+    "first": {
+      "source_db_sha256": "c1963f8da15cab9340a68c821a6c9a54d1b202d2593fd04569761a75f593b3d8",
+      "fixture_sha256": "2dbac22dbc661b5afaf947b388dd0d902596ab14894b3a05dbc3d740446297a5",
+      "parent_cost_usd": 0.00055499,
+      "child_cost_usd": null
+    },
+    "second": {
+      "source_db_sha256": "c88a965dcd6a18eb343dbe37a9314273f2a9973dc87eff545b83fc3c17a79997",
+      "fixture_sha256": "97f4708d0349d63409e2418faf3cb533d595d4469a949bb7101ab4cb619fe2e2",
+      "parent_cost_usd": 0.0008804399999999999,
+      "child_cost_usd": 8.609999999999999e-05
+    }
+  },
+  "sanitization": "All ids, joins, counters, costs, models, providers and timestamps are real. The session titles are replaced. Message parts keep only the part type, the tool name and the finish reason and time. Only the sessions and messages tables are exported. schema.sql is the schema of the captured database."
+}
