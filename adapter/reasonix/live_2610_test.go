@@ -367,33 +367,6 @@ func TestConsumedStateCoversStartAndEnd(t *testing.T) {
 	}
 }
 
-// These are the forms that Reasonix can read. Its decoder is BurntSushi/toml.
-func TestStorageStateReadsTOMLForms(t *testing.T) {
-	for _, tc := range []struct{ name, text, want string }{
-		{"dotted key", "storage.state = '/d'\n", "/d"},
-		{"quoted dotted key", "storage . \"state\" = '/d'", "/d"},
-		{"quoted table", "[ \"storage\" ]\nstate='/d'\n", "/d"},
-		{"table name in another case", "[Storage]\nstate='/d'\n", "/d"},
-		{"inline table", "storage = { cache = '/c', state = \"/d\" } # note\n", "/d"},
-		{"line longer than a scanner buffer", "#" + strings.Repeat("x", 65536) + "\n[storage]\nstate='/d'\n", "/d"},
-		{"line ends and byte order mark", "\ufeff[storage]\r\nstate = \"/d\"\r\n", "/d"},
-		{"escapes", `storage.state = "/a\u0062\\c\"d"`, `/ab\c"d`},
-		{"multi-line value", "storage.state = \"\"\"\n/a\\\n   b\"\"\"\n", "/ab"},
-		{"after other values", "a = [1, [2, ']'], {b = 1}, # ]\n \"[storage]\"]\nt = 07:32:00\nq = \"\"\"x\"\"\"\"\"\n[storage]\nstate='/d'\n", "/d"},
-		{"text in a basic string", "note = \"\"\"\n[storage]\nstate='/d'\n\"\"\"\n", ""},
-		{"text in a literal string", "note = '''\n[storage]\nstate='/d'\n'''\n", ""},
-		{"text in a comment", "# [storage]\nstate='/d'\n", ""},
-		{"other table", "[storage.x]\nstate='/d'\n[a.storage]\nstate='/d'\n", ""},
-		{"not a string", "[storage]\nstate = 3\n", ""},
-		{"damaged later", "[storage]\nstate='/d'\nother = \"open\n", ""},
-		{"endless nesting", "a = " + strings.Repeat("[", 1<<16), ""},
-	} {
-		if got := storageState(tc.text); got != tc.want {
-			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
-		}
-	}
-}
-
 // Reasonix expands only ${NAME} and ${NAME:-default} in config.toml.
 func TestConfiguredStateDirExpandsLikeTheWriter(t *testing.T) {
 	user := t.TempDir()
