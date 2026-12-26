@@ -208,21 +208,149 @@
     {
       "tool": "opencode",
       "harness": "OpenCode",
-      "version": "1.18.29 SQLite; 1.1.65 native JSON fallback",
-      "captured_at": "2026-09-12T16:17:33Z",
+      "version": "2.6.7 SQLite (2.x tables); 1.19.6 SQLite (1.x tables); 1.1.65 native JSON fallback",
+      "captured_at": "2026-12-26T18:51:59Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Run the installed OpenCode 1.18.29 executable once with temporary HOME/config/data/cache/state and the existing local Ollama endpoint, a 55-second process limit and a bounded read prompt; capture the stopped DB family. The actual run inherited repository PWD despite temporary cwd; .git/opencode was opened for writing and prior bytes are unknown. No original usage DB/config write target appeared in the trace.",
-        "Keep primary session/message/part/tool-call identities, accounting, ordering and timestamps; remove text/tool arguments/results and replace project paths. Replay the first completed message, repeated prefix, actual second message, full source and idle checkpoint.",
-        "Separately replay the earlier immutable main-only two-message extraction. Its embedded session version 1.18.4 does not bind each message to that writer, and its WAL tail was excluded.",
-        "For the native JSON fallback, run official pinned 1.1.65 for one bounded read on the existing local Ollama Cloud endpoint with explicit temporary cwd/PWD/HOME/XDG/config/TMP roots. Verify the release digest, executable version/hash, original source/config sentinels and input bytes. Preserve genuine native message/part/session files; see adapter/opencode/testdata/live-json-1.1.65/README.md for capture time and exact hashes."
+        "Download opencode-linux-x64.tar.gz of v2.6.7 and v1.19.6 from the official GitHub releases and compare the release digests. Run each program with an empty environment, a temporary HOME, XDG and TMPDIR, PWD equal to the temporary working folder, and a 120-second limit. The model is an Ollama Cloud model through the local Ollama. A local proxy records only the usage counters of each response.",
+        "2.6.7, new data folder: run --standalone with a prompt that reads a small text file, then continue the session with a second prompt, then stage and commit a revert of the second prompt through the api command and send one more prompt. Take the database after each step.",
+        "2.6.7, sessions: one prompt that starts a sub-agent, then run --fork of that session, then session.compact through the api command, then one more prompt.",
+        "Upgrade: with 1.19.6 run the same two prompts and one POST /session/{id}/summarize in a new data folder. Then run one prompt of 2.6.7 on that folder. The first two states are the 1.19.6 replay.",
+        "2.0.0 from the npm package @opencode/cli-linux-x64: one prompt that reads the file. This version keeps the parts inside the message row.",
+        "Replay each state, the same state again, the growth, and a full read against one ledger. The older 1.18.29, 1.18.4 and 1.1.65 fixtures and their tests did not change."
       ],
-      "sanitization": "Stable source identities are preserved exactly in both SQL fixtures. Content and project paths are scrubbed. Current executable SHA256 ca6c0e1f42be3120595bf6848937e7586ec862c87fa7aa111e89c7cc6e9a4650 matched before/after the 15.813-second capture. Current fixture SHA256 5d62295b0ef658d27d88e3af3e0328f26e1027bc82d78bb5918b5314c6ead6c8. Historical source-main SHA256 7afc82fd84575b3e9b501374fdf95cf2add7fdf952bda4c507944975241bfc30; historical fixture SHA256 38a8f27d5ccd5af68ec2524ddbf0b7bce78b51f53b2d0cb4b38dd17513bd1ecc. Current observed reasoning is zero; historical reasoning is nonzero but only session-version provenance is available. Exact unchanged 1.18.29 executable writer excerpts prove reasoning is removed from stored output and retained separately; byte offsets, hashes and constructed vectors are in adapter/opencode/testdata/live-1.18.29.reasoning.json. TestWriter11829ConstructedReasoningOnly pins that accounting relationship. This is the allowed writer-proof alternative, not live nonzero reasoning. Native JSON captured 2026-09-12T16:58:53.725314Z on linux/amd64 by exact 1.1.65 executable f8c0ff3e406b0448a4ed5df07c316e89f6fb6848da2ffb9879fdf6671e8acd4e. Original primary/link IDs and counters retained. That legacy writer retains reasoning inside output; TestWriterReasoningOverlapIdentity removes overlap only when the positive provider total proves it. Current additive and ambiguous records keep existing normalization; stable keys and historical ledger rows are unchanged. JSON supplies usage only; SQLite supplies joined activity.",
+      "sanitization": "Session, message, part and call ids, counters, model names, tool names, status values, rowids and timestamps are unchanged. Text, reasoning text, tool input and output, titles, snapshots and account columns are removed, and paths are replaced by /workspace/project. Executable SHA256: 2.6.7 e92f7128630d206bd32ae5a8e9adfed106b1c97082ffdc591e742ae6a396d34f; 1.19.6 aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173; 2.0.0 5bba9cb9e7676b8349b9f685dae9911dc0e9da51a1f5b3e5aa8805e08243c407. Fixture SHA256: live-2.6.7.sql e1b5d4707f007c8bc171f65a1dc8fd10696184d109b4ca38b4700bb77dd83bd7; live-2.6.7-sessions.sql 2cef9d4f4b9df5bdaf2e858025732cf825c1a7d105f3db37be55631f02356e7e; live-upgrade-1.19.6-2.6.7.sql e0c609584b9e5f3d2f1300fb9fc6bfe45b157f614d61dd75286ebb436f56ccce; live-2.0.0.sql 5687d97566773f8927d81d96e5d2de1dab1915fee7e185456c31e9d6550952a0; live-1.19.6.sql 9b102c058b06dd9c5ed5b13ed97d4fed4c615ccf4dfa5479cf4b0f3e291c29a6. The counters of every message agree with the proxy. The endpoint reported no reasoning tokens and no cache write, so these are zero in the new fixtures; adapter/opencode/testdata/writer-2.6.7-reasoning.sql (SHA256 f500c68630950969759fbcdd2cec493d49cb8aff6fcdaddb9c0df09ea97b4cce) closes this point: the real 2.6.7 executable wrote it, but the counters came from a local stub server, not from a model. The stub reported 220 reasoning tokens inside 301 completion tokens and 600 cached plus 50 cache-write tokens inside 1001 prompt tokens, total 1302; and, in the Anthropic shape, 310 thinking tokens inside 401 output tokens, with input 201, cache read 900 and cache write 70, sum 1572. The writer stores input, output without reasoning, reasoning, cache read and cache write as separate additive counters. TestWriter267ReasoningAndCacheAreAdditive pins both messages and both totals. Nonzero live reasoning is in the 1.18.4 fixture only. Not in any message row, and therefore not reported: title requests and code-mode generate requests (2.x adds them only to the running totals in session_v2) and failed compactions, which have no model.",
       "surfaces": [
         {
-          "name": "SQLite message database",
+          "name": "SQLite 2.x tables that 2.6.7 wrote",
+          "origin": "live",
+          "fixture": "adapter/opencode/testdata/live-2.6.7.sql",
+          "package": "./adapter/opencode",
+          "oracle": "TestLiveWriter267DBReplay",
+          "discriminator": "completed assistant row in session_message, in a database without a message table; includes a committed revert that uses rowids again",
+          "required_anchors": [
+            "session_message.id",
+            "session_message.type",
+            "session_message.data",
+            "session_v2.directory",
+            "session_v2.fork_session_id",
+            "session_part.message_id",
+            "session_part.call_id"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "SQLite 2.x sub-agent, fork and compaction that 2.6.7 wrote",
+          "origin": "live",
+          "fixture": "adapter/opencode/testdata/live-2.6.7-sessions.sql",
+          "package": "./adapter/opencode",
+          "oracle": "TestLiveWriter267ForkSubagentCompaction",
+          "discriminator": "session_v2.parent_id and fork_session_id; compaction row with tokens",
+          "required_anchors": [
+            "session_message.id",
+            "session_message.type",
+            "session_message.data",
+            "session_v2.directory",
+            "session_v2.fork_session_id",
+            "session_part.message_id",
+            "session_part.call_id",
+            "session_v2.time_created",
+            "session_message.time_created"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "SQLite database of 1.19.6 upgraded by 2.6.7",
+          "origin": "live",
+          "fixture": "adapter/opencode/testdata/live-upgrade-1.19.6-2.6.7.sql",
+          "package": "./adapter/opencode",
+          "oracle": "TestLiveUpgrade1196To267CountsOnce",
+          "discriminator": "message and session_message in one file with the same message ids",
+          "required_anchors": [
+            "message.id",
+            "message.data",
+            "session_message.id",
+            "session_message.type",
+            "session_message.data",
+            "session_v2.directory",
+            "session_v2.fork_session_id",
+            "session_part.message_id",
+            "session_part.call_id"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "SQLite 2.x inline parts that 2.0.0 wrote",
+          "origin": "live",
+          "fixture": "adapter/opencode/testdata/live-2.0.0.sql",
+          "package": "./adapter/opencode",
+          "oracle": "TestLiveWriter200InlineParts",
+          "discriminator": "tool parts in session_message.data.content, no session_part table",
+          "required_anchors": [
+            "session_message.id",
+            "session_message.type",
+            "session_message.data",
+            "session_v2.directory",
+            "session_v2.fork_session_id"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "SQLite message database that 1.19.6 wrote",
+          "origin": "live",
+          "fixture": "adapter/opencode/testdata/live-1.19.6.sql",
+          "package": "./adapter/opencode",
+          "oracle": "TestLiveWriter1196DBReplay",
+          "discriminator": "completed assistant message in the 1.x message table",
+          "required_anchors": [
+            "message.id",
+            "message.session_id",
+            "message.data",
+            "session.directory",
+            "part.message_id",
+            "part.data"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": true,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "SQLite message database that 1.18.29 wrote",
           "origin": "live",
           "fixture": "adapter/opencode/testdata/live-1.18.29.sql",
           "package": "./adapter/opencode",
@@ -242,11 +370,11 @@
             "joined_activity": true,
             "unattributed_activity": false,
             "turn_context": false,
-            "reasoning": true
+            "reasoning": false
           }
         },
         {
-          "name": "JSON message tree fallback",
+          "name": "JSON message tree fallback that 1.1.65 wrote",
           "origin": "live",
           "fixture": "adapter/opencode/testdata/live-json-1.1.65",
           "package": "./adapter/opencode",
@@ -264,7 +392,7 @@
             "joined_activity": false,
             "unattributed_activity": false,
             "turn_context": false,
-            "reasoning": true
+            "reasoning": false
           }
         },
         {
@@ -296,7 +424,7 @@
         {
           "name": "split-identity",
           "package": "./adapter/opencode",
-          "test": "TestJSONTreeAndDBSameDedupKey"
+          "test": "TestLiveUpgrade1196To267CountsOnce"
         },
         {
           "name": "cumulative-vs-event",
@@ -304,7 +432,7 @@
         },
         {
           "name": "assigned-not-accumulated",
-          "not_applicable": "The supported message surfaces contain no session last-value token column."
+          "not_applicable": "session and session_v2 have running token totals. The adapter does not read them; it reads only the counters of each message."
         }
       ],
       "gaps": []

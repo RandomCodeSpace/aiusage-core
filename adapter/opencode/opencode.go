@@ -5,9 +5,11 @@
 //
 //   - SQLite "opencode.db" (or the first "opencode-<token>.db") — table
 //     `message(id, session_id, data)` where `data` is the message JSON.
+//     OpenCode 2.x writes `session_message` in the same file instead and leaves
+//     an upgraded `message` table frozen, so both tables are read (see v2.go).
 //   - JSON files under "storage/message/**/*.json" (the same shape).
 //
-// Both carry the same per-message `data` payload:
+// The JSON files and `message` carry the same per-message `data` payload:
 //
 //	{id, sessionID, providerID, modelID, time:{created:<ms>},
 //	 tokens:{input, output, reasoning, cache:{read, write}, total},
@@ -223,6 +225,9 @@ type dbState struct {
 	Pending []int64  `json:"pending,omitempty"`
 	Legacy  bool     `json:"legacy,omitempty"`
 	Files   *dbFiles `json:"files,omitempty"`
+	// V2 is the cursor of the 2.x table. Checkpoints from before 2.x support do
+	// not have it. Their file gate must not hide 2.x rows that nobody read.
+	V2 *v2Cursor `json:"v2,omitempty"`
 }
 
 type fileStamp struct {
@@ -281,7 +286,7 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 	}
 	var state dbState
 	stateValid := cp != nil && cp.State != "" && json.Unmarshal([]byte(cp.State), &state) == nil && validDBState(state, cp.Watermark)
-	if stateValid && cp.Tool == model.ToolOpenCode && cp.SourcePath == src.Path && state.Files != nil && *state.Files == before {
+	if stateValid && cp.Tool == model.ToolOpenCode && cp.SourcePath == src.Path && state.V2 != nil && state.Files != nil && *state.Files == before {
 		return adapter.Observation{}, nil
 	}
 	absolute, err := filepath.Abs(src.Path)
@@ -317,11 +322,17 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 		return adapter.Observation{}, fmt.Errorf("%w: opencode incomplete modern message schema in %s", adapter.ErrSourceFormat, src.Path)
 	}
 	modern := anchors == 2
+	v2, err := readV2Schema(ctx, tx)
+	if err != nil {
+		return adapter.Observation{}, fmt.Errorf("opencode: schema %s: %w", src.Path, err)
+	}
+	// A database that 2.x created has no message table.
+	v2Only := v2.present && !v2.hasMessage
 	watermark := int64(0)
 	if cp != nil {
 		watermark = cp.Watermark
 	}
-	if modern {
+	if modern || v2Only {
 		if cp == nil || cp.State == "" || (stateValid && state.Legacy) {
 			watermark = 0
 			state = dbState{}
@@ -341,7 +352,11 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 		payload = `CASE WHEN CASE WHEN json_valid(data) THEN json_extract(data, '$.role') END = 'user'
 			THEN '{"role":"user"}' ELSE data END`
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT rowid, id, session_id, `+payload+` FROM message
+	table := "message"
+	if v2Only {
+		table = noMessages
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT rowid, id, session_id, `+payload+` FROM `+table+`
  WHERE rowid > ? OR rowid IN (SELECT value FROM json_each(?)) ORDER BY rowid`, watermark, string(pendingJSON))
 	if err != nil {
 		return adapter.Observation{}, fmt.Errorf("opencode: query %s: %w", src.Path, err)
@@ -417,6 +432,16 @@ func collectDB(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoi
 		obs.CodeChanges, err = collectCodeChanges(ctx, tx)
 		diagnostics = errors.Join(diagnostics, err)
 	}
+	if v2.present {
+		events, calls, err := collectV2(ctx, tx, src, v2, &state)
+		if err != nil {
+			return obs, errors.Join(diagnostics, fmt.Errorf("opencode: 2.x messages %s: %w", src.Path, err))
+		}
+		obs.Events = append(obs.Events, events...)
+		obs.Activity = append(obs.Activity, calls...)
+	} else {
+		state.V2 = &v2Cursor{}
+	}
 	if err := tx.Commit(); err != nil {
 		return obs, errors.Join(diagnostics, fmt.Errorf("opencode: snapshot %s: %w", src.Path, err))
 	}
@@ -478,7 +503,6 @@ func collectActivity(ctx context.Context, db *sql.Tx, src adapter.Source, events
 
 	var (
 		parts   []toolPart
-		byMsg   = map[string]int{}
 		scanErr error
 	)
 	for rows.Next() {
@@ -502,10 +526,19 @@ func collectActivity(ctx context.Context, db *sql.Tx, src adapter.Source, events
 			messageID: msgID.String, partID: partID.String,
 			createdMS: created.Int64, name: n,
 		})
-		byMsg[msgID.String]++
 	}
 	if err := errors.Join(rows.Err(), scanErr); err != nil {
 		return nil, err
+	}
+	return joinActivity(src, events, parts), nil
+}
+
+// joinActivity attributes tool calls, ordered by message, to the usage events
+// of their messages.
+func joinActivity(src adapter.Source, events []model.UsageEvent, parts []toolPart) []model.ActivityEvent {
+	byMsg := map[string]int{}
+	for _, p := range parts {
+		byMsg[p.messageID]++
 	}
 
 	// Attributes come from the message's own usage event, so an activity row and
@@ -547,7 +580,7 @@ func collectActivity(ctx context.Context, db *sql.Tx, src adapter.Source, events
 		}
 		out = append(out, a)
 	}
-	return out, nil
+	return out
 }
 
 // collectJSON walks storage/message/**/*.json read-only, parsing each as a
