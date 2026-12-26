@@ -27,7 +27,39 @@ type entry struct {
 	Message   *message `json:"message"`  // message entries only
 	// Usage on compaction / branch_summary entries: the cost of the LLM call
 	// that generated the summary. `summary` itself is deliberately not decoded.
+	// A Pi `usage` entry (0.86.0 and later) uses the same field, and it names its
+	// own provider and model.
 	Usage *usage `json:"usage"`
+	Model string `json:"model"` // usage entries only
+	// CustomType and Data are read for one OpenClaw entry only: the compaction
+	// attempt. Data stays raw until the type is known, and attempt() then keeps
+	// the counters and the model.
+	CustomType string          `json:"customType"`
+	Data       json.RawMessage `json:"data"`
+	// SupersedesEntryID marks a message that an OpenClaw rewrite copied under a
+	// new id. The original row stays in the transcript.
+	SupersedesEntryID string `json:"supersedesEntryId"`
+}
+
+// compactionAttempt is the content of an OpenClaw compaction-attempt entry.
+type compactionAttempt struct {
+	Usage     *usage          `json:"usage"`
+	Provider  string          `json:"provider"`
+	Model     string          `json:"model"`
+	Timestamp json.RawMessage `json:"timestamp"`
+}
+
+// attempt decodes the usage of one OpenClaw compaction request, or returns nil
+// when this is another entry.
+func (e entry) attempt() *compactionAttempt {
+	if e.Type != "custom" || e.CustomType != compactionAttemptType {
+		return nil
+	}
+	var a compactionAttempt
+	if json.Unmarshal(e.Data, &a) != nil || a.Usage == nil || a.Usage.Input == nil || a.Usage.Output == nil {
+		return nil
+	}
+	return &a
 }
 
 // message is one assistant/user/toolResult message. Only assistant messages
@@ -48,6 +80,54 @@ type message struct {
 	StopReason    string          `json:"stopReason"`
 	Usage         *usage          `json:"usage"`
 	Content       json.RawMessage `json:"content"`
+	// Timestamp is the time of the response in milliseconds. It stays the same
+	// when OpenClaw copies the message to a new entry.
+	Timestamp json.RawMessage `json:"timestamp"`
+	// NestedCalls lists the calls that a Pi tool made, for example a codemode
+	// script. The call arguments have no field here.
+	NestedCalls *nestedCalls `json:"nestedCalls"`
+	// CustomType and Details are read for one OpenClaw message only: the record
+	// of a nested tool call. nested() keeps the tool name and the call id.
+	CustomType string          `json:"customType"`
+	Details    json.RawMessage `json:"details"`
+}
+
+type nestedCalls struct {
+	Calls []nestedCall `json:"calls"`
+}
+
+type nestedCall struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// nested returns the tool calls that another tool made. The provider response
+// does not contain them, so no usage object belongs to them.
+func (m *message) nested() []nestedCall {
+	if m.Role == "toolResult" && m.NestedCalls != nil {
+		return m.NestedCalls.Calls
+	}
+	if m.Role != "custom" || m.CustomType != nestedToolType {
+		return nil
+	}
+	var d struct {
+		RunID string `json:"runId"`
+		ID    string `json:"toolCallId"`
+		Name  string `json:"toolName"`
+	}
+	if json.Unmarshal(m.Details, &d) != nil || d.ID == "" {
+		return nil
+	}
+	return []nestedCall{{ID: d.RunID + "/" + d.ID, Name: d.Name}}
+}
+
+// millis reads a millisecond time, or returns zero for any other value.
+func millis(raw json.RawMessage) int64 {
+	var ms float64
+	if json.Unmarshal(raw, &ms) != nil {
+		return 0
+	}
+	return int64(ms)
 }
 
 // Blocks decodes the content array, or returns nothing when the field is a
@@ -100,7 +180,16 @@ type usage struct {
 	ReasoningTokens *int64 `json:"reasoningTokens"`
 	TotalTokens     int64  `json:"totalTokens"`
 	Cost            cost   `json:"cost"`
+	// UsageReport is OpenClaw's own statement about these counters. With the
+	// state "unavailable" the provider gave no complete report, and the numbers
+	// can be estimates of OpenClaw.
+	UsageReport struct {
+		State string `json:"state"`
+	} `json:"usageReport"`
 }
+
+// unavailable reports that OpenClaw itself does not count this usage.
+func (u usage) unavailable() bool { return u.UsageReport.State == "unavailable" }
 
 // cost is the USD breakdown pi stamps beside the token counts.
 type cost struct {
@@ -109,6 +198,8 @@ type cost struct {
 	CacheRead  float64 `json:"cacheRead"`
 	CacheWrite float64 `json:"cacheWrite"`
 	Total      float64 `json:"total"`
+	// Status is "partial" when OpenClaw had no rate for some of the tokens.
+	Status string `json:"status"`
 }
 
 // auditPayload is the ALLOW-LIST persisted in UsageEvent.Raw. It is built by
