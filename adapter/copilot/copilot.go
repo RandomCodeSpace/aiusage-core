@@ -39,7 +39,9 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -155,8 +157,8 @@ func (Adapter) Capabilities() model.ToolCapability {
 }
 
 // Discover finds every OTEL JSONL file under <root>/.copilot/otel (recursively)
-// and, additively, the single file named by COPILOT_OTEL_FILE_EXPORTER_PATH,
-// then every <root>/.copilot/session-state/<id>/events.jsonl. Each file becomes
+// and, additively, the file named by COPILOT_OTEL_FILE_EXPORTER_PATH with its
+// rolled-over archives, then every <root>/.copilot/session-state/<id>/events.jsonl. Each file becomes
 // one Source; the session store rides along on the OTEL sources as
 // Meta["cost_db"] rather than becoming one of its own (see the metaCostDB
 // comment). Every absence is normal and reported as no source and no error: the
@@ -219,8 +221,11 @@ func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]ad
 	}
 
 	if env := strings.TrimSpace(os.Getenv(ExporterEnv)); env != "" {
-		if fi, err := os.Stat(env); err == nil && !fi.IsDir() {
-			add(env)
+		if p, ok := absFile(env); ok { // an open of a named pipe would block
+			add(p)
+		}
+		for _, p := range rolloverArchives(env) {
+			add(p)
 		}
 	}
 
@@ -320,16 +325,24 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 	if err != nil {
 		return adapter.Observation{}, nil // absent/unreadable: nothing to report (opt-in feature)
 	}
-	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
-	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS {
+	if cp != nil && cp.Size == fi.Size() && cp.MTimeNS == fi.ModTime().UnixNano() {
 		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 	}
 
+	f, err := os.Open(src.Path) // O_RDONLY
+	if err != nil {
+		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
+	}
+	defer f.Close()
+	// A rollover can put a new file at this path after the check above.
+	if fi, err = f.Stat(); err != nil {
+		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
+	}
 	newCp := &model.SourceCheckpoint{
-		Tool: model.ToolCopilot, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
+		Tool: model.ToolCopilot, SourcePath: src.Path, Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano(),
 	}
 
-	records, err := readRecords(src.Path)
+	records, skipped, err := readRecords(f)
 	if err != nil {
 		// Failed or partial read: no checkpoint, so the next cycle retries even
 		// if size+mtime are unchanged. Partial records are dropped too —
@@ -338,7 +351,7 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
 	}
 	if len(records) == 0 {
-		return adapter.Observation{Checkpoint: newCp}, nil
+		return adapter.Observation{Checkpoint: newCp}, skippedError(src.Path, skipped)
 	}
 
 	fallbackTS := fi.ModTime().UTC()
@@ -364,7 +377,11 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 		}
 	}
 
-	emitted := filterEmitted(cands)
+	emitted, err := dropArchivedRepeats(filterEmitted(cands), src.Path)
+	if err != nil {
+		// Unknown repeats: hold the file back rather than count twice.
+		return adapter.Observation{}, fmt.Errorf("copilot: read archives of %s: %w", src.Path, err)
+	}
 	attributeSubAgentCost(emitted, spans, costDBOf(src))
 	events := candidatesToEvents(emitted, src.Path)
 
@@ -373,7 +390,7 @@ func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckp
 		Activity:     activity,
 		TurnContexts: turnContexts(emitted, events, spans, src.Path),
 		Checkpoint:   newCp,
-	}, nil
+	}, skippedError(src.Path, skipped)
 }
 
 // costDBOf returns the session store path recorded on the source, if any.
@@ -511,36 +528,71 @@ type spanContextObj struct {
 	SpanID  json.RawMessage `json:"spanId"`
 }
 
-// readRecords streams the file line by line into typed records, keeping only
-// lines that contain the "attributes" marker and decode as JSON objects. A
-// non-nil error (open failure or scanner error) means the read did not
+// readRecords streams one export line by line into typed records, keeping only
+// lines that contain the "attributes" marker and decode as JSON objects. skipped
+// counts the oversized lines. A non-nil error means the read did not
 // complete; the caller must not checkpoint the file.
-func readRecords(path string) ([]*otelRecord, error) {
-	f, err := os.Open(path) // O_RDONLY
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	var out []*otelRecord
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024) // OTEL lines can be large
-	for sc.Scan() {
-		line := sc.Bytes()
+func readRecords(r io.Reader) (out []*otelRecord, skipped int, err error) {
+	skipped, err = eachLine(r, func(line []byte) error {
 		if !bytes.Contains(line, []byte(attrMarker)) {
-			continue
+			return nil
 		}
 		rec := &otelRecord{}
 		if err := json.Unmarshal(line, rec); err != nil {
-			continue
+			return nil
 		}
 		rec.ts, rec.hasTS = timestampFromRecord(rec)
 		if !rec.hasTS {
 			rec.stamp = contentStamp(line)
 		}
 		out = append(out, rec)
+		return nil
+	})
+	return out, skipped, err
+}
+
+// maxLineBytes bounds the memory for one line of an export or an events file.
+const maxLineBytes = 16 * 1024 * 1024
+
+// eachLine calls visit for each line of r, without its line end. The line is
+// only valid during the call. A line above maxLineBytes is dropped and counted,
+// so it does not hide the lines after it.
+func eachLine(r io.Reader, visit func(line []byte) error) (skipped int, err error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var line []byte
+	tooLong := false
+	for {
+		part, err := br.ReadSlice('\n')
+		if tooLong = tooLong || len(line)+len(part) > maxLineBytes; !tooLong {
+			line = append(line, part...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil && err != io.EOF {
+			return skipped, err
+		}
+		if tooLong {
+			skipped++
+		} else if body := bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r")); len(body) > 0 {
+			if err := visit(body); err != nil {
+				return skipped, err
+			}
+		}
+		if err == io.EOF {
+			return skipped, nil
+		}
+		line, tooLong = line[:0], false
 	}
-	return out, sc.Err()
+}
+
+// skippedError reports dropped lines. The read itself completed, so the caller
+// still returns its rows and its checkpoint.
+func skippedError(path string, skipped int) error {
+	if skipped == 0 {
+		return nil
+	}
+	return fmt.Errorf("copilot: skipped %d oversized record(s) in %s", skipped, path)
 }
 
 // traceContext accumulates fallback model/session for records sharing a traceId.
@@ -649,6 +701,13 @@ func toCandidate(rec *otelRecord, index int, fallbackTS time.Time, traceModels, 
 		input = 0
 	} else {
 		input -= cacheRead
+	}
+	// Cache-write is a subset of input too. The vendor's own price rows prove it:
+	// input 4 + cache_read 1,739 + cache_write 3,379 = input_tokens 5,122. Only an
+	// exporter whose own total has room for the cache writes beside the input
+	// keeps its split.
+	if cacheCreation <= input && (totalAttr <= 0 || input+cacheRead+cacheCreation+output > totalAttr) {
+		input -= cacheCreation
 	}
 
 	// Reconcile against the provider total. extra == reasoning per spec; the

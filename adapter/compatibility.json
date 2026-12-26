@@ -139,43 +139,41 @@
     {
       "tool": "copilot",
       "harness": "GitHub Copilot CLI",
-      "version": "1.0.82",
-      "captured_at": "2026-08-31T14:55:07Z",
+      "version": "1.0.129",
+      "captured_at": "2026-12-26T18:55:21Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
         "copilot --version",
-        "Create an empty temporary working directory and keep OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false.",
-        "COPILOT_OTEL_FILE_EXPORTER_PATH='<temporary capture>/otel.jsonl' COPILOT_OTEL_EXPORTER_TYPE=file COPILOT_OTEL_ENABLED=true OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false copilot -C '<empty temporary directory>' --prompt '<bounded arithmetic prompt that explicitly forbids tools>' --mode plan --allow-all-tools --available-tools= --disable-builtin-mcps --no-custom-instructions --no-remote --no-remote-export --max-ai-credits 30 --output-format json --usage-output-file '<temporary capture>/usage.json'"
+        "Create an empty temporary working directory and a temporary COPILOT_HOME. The existing login stays in its own store. Start the program with env -i and only the variables it needs.",
+        "COPILOT_HOME='<temporary home>/.copilot' COPILOT_AUTO_UPDATE=false COPILOT_OTEL_FILE_EXPORTER_PATH='<temporary capture>/otel.jsonl' COPILOT_OTEL_EXPORTER_TYPE=file COPILOT_OTEL_ENABLED=true OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false copilot --prompt '<bounded arithmetic prompt that explicitly forbids tools>' --session-id <new uuid> --mode plan --allow-all-tools --available-tools= --disable-builtin-mcps --no-custom-instructions --no-remote --no-remote-export --max-ai-credits 30 --output-format json --no-auto-update --disable-client-telemetry --usage-output-file '<temporary capture>/usage.json'",
+        "COPILOT_HOME='<temporary home>/.copilot' COPILOT_AUTO_UPDATE=false COPILOT_OTEL_FILE_EXPORTER_PATH='<temporary capture>/otel.jsonl' COPILOT_OTEL_EXPORTER_TYPE=file COPILOT_OTEL_ENABLED=true OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=false copilot --prompt '<second bounded prompt that needs reasoning>' --resume=<the same uuid> --model claude-sonnet-5.5 --reasoning-effort high --mode plan --allow-all-tools --available-tools= --disable-builtin-mcps --no-custom-instructions --no-remote --no-remote-export --max-ai-credits 30 --output-format json --no-auto-update --disable-client-telemetry --usage-output-file '<temporary capture>/usage.json'",
+        "Read session-store.db with a read-only connection, WAL included, and copy session-state/<uuid>/events.jsonl."
       ],
-      "sanitization": "Content capture was disabled and the bounded turn invoked no tools. The focused 1.0.82 fixture keeps the flat span shape, model, timestamps, token counters, and nano-AIU valuation; trace, span, response, and conversation identifiers were replaced, and tool definitions plus operational request metadata were removed. The earlier multi-surface fixture retains its existing content replacements and cross-surface identity shape.",
+      "sanitization": "Content capture was disabled and the two turns invoked no tools. The 1.0.129 fixtures keep record order, span names and links, models, timestamps, token counters, price rows and nano-AIU values of one session on all three surfaces. Trace, span, response, event and conversation identifiers were replaced; tool definitions, context lists, the pseudonymous user id, service request ids and working directory data were removed; message text is a placeholder. The older multi-surface fixtures from 1.0.80 and the 1.0.82 span keep their earlier replacements.",
       "surfaces": [
         {
           "name": "OTEL JSONL",
           "origin": "live",
-          "fixture": "adapter/copilot/testdata/otel.jsonl",
+          "fixture": "adapter/copilot/testdata/otel-1.0.129.jsonl",
           "package": "./adapter/copilot",
-          "oracle": "TestDiscoverFindsEverySurface",
-          "discriminator": "OTLP resourceSpans or resourceMetrics envelope",
-          "required_anchors": ["resourceSpans", "scopeSpans", "spans", "attributes"],
-          "evidence": {
-            "nonzero_usage": true,
-            "nonzero_vendor_cost": false,
-            "joined_activity": false,
-            "unattributed_activity": true,
-            "turn_context": false,
-            "reasoning": false
-          }
-        },
-        {
-          "name": "OTEL JSONL reasoning span",
-          "origin": "live",
-          "fixture": "adapter/copilot/testdata/otel-1.0.82.jsonl",
-          "package": "./adapter/copilot",
-          "oracle": "TestLiveReasoningIsInsideOutput",
+          "oracle": "TestLive129ThreeSurfacesCountEachCallOnce",
           "discriminator": "flat chat span with GenAI usage attributes",
-          "required_anchors": ["type", "traceId", "spanId", "gen_ai.operation.name", "gen_ai.response.model", "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens", "gen_ai.usage.reasoning.output_tokens", "github.copilot.nano_aiu"],
+          "required_anchors": [
+            "type",
+            "traceId",
+            "spanId",
+            "parentSpanId",
+            "gen_ai.operation.name",
+            "gen_ai.response.model",
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.cache_read.input_tokens",
+            "gen_ai.usage.cache_write.input_tokens",
+            "gen_ai.usage.reasoning.output_tokens",
+            "github.copilot.nano_aiu"
+          ],
           "evidence": {
             "nonzero_usage": true,
             "nonzero_vendor_cost": true,
@@ -188,11 +186,122 @@
         {
           "name": "session-store usage ledger",
           "origin": "live",
+          "fixture": "adapter/copilot/testdata/session-store-1.0.129.sql",
+          "package": "./adapter/copilot",
+          "oracle": "TestLive129LedgerAgreesWithTheExport",
+          "discriminator": "assistant_usage_events SQLite table",
+          "required_anchors": [
+            "session_id",
+            "parent_tool_call_id",
+            "model",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "reasoning_tokens",
+            "total_nano_aiu",
+            "token_details_json",
+            "event_id"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": true,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": true
+          }
+        },
+        {
+          "name": "session-state event stream",
+          "origin": "live",
+          "fixture": "adapter/copilot/testdata/session-state-1.0.129/99999999-1290-4000-8000-000000000001/events.jsonl",
+          "package": "./adapter/copilot",
+          "oracle": "TestLive129ThreeSurfacesCountEachCallOnce",
+          "discriminator": "session event record with type and data",
+          "required_anchors": [
+            "type",
+            "data",
+            "id",
+            "timestamp"
+          ],
+          "evidence": {
+            "nonzero_usage": false,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "OTEL JSONL with tools (older capture, 1.0.80)",
+          "origin": "live",
+          "fixture": "adapter/copilot/testdata/otel.jsonl",
+          "package": "./adapter/copilot",
+          "oracle": "TestTurnContextNamesOnlySubagentTurns",
+          "discriminator": "flat span and cumulative metric records in one file",
+          "required_anchors": [
+            "type",
+            "traceId",
+            "spanId",
+            "parentSpanId",
+            "attributes",
+            "dataPoints",
+            "gen_ai.agent.name",
+            "gen_ai.tool.name",
+            "gen_ai.tool.call.id"
+          ],
+          "evidence": {
+            "nonzero_usage": false,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": true,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "OTEL JSONL reasoning span (older capture, 1.0.82)",
+          "origin": "live",
+          "fixture": "adapter/copilot/testdata/otel-1.0.82.jsonl",
+          "package": "./adapter/copilot",
+          "oracle": "TestLiveReasoningIsInsideOutput",
+          "discriminator": "flat chat span with GenAI usage attributes",
+          "required_anchors": [
+            "type",
+            "traceId",
+            "spanId",
+            "gen_ai.operation.name",
+            "gen_ai.response.model",
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.reasoning.output_tokens",
+            "github.copilot.nano_aiu"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": true,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": true
+          }
+        },
+        {
+          "name": "session-store usage ledger with subagents (older capture, 1.0.80)",
+          "origin": "live",
           "fixture": "adapter/copilot/testdata/usage.sql",
           "package": "./adapter/copilot",
           "oracle": "TestCostIsVendorPricedAndNeverExceedsTheVendorTotal",
           "discriminator": "assistant_usage_events SQLite table",
-          "required_anchors": ["session_id", "model", "input_tokens", "output_tokens", "total_nano_aiu"],
+          "required_anchors": [
+            "session_id",
+            "model",
+            "input_tokens",
+            "output_tokens",
+            "total_nano_aiu"
+          ],
           "evidence": {
             "nonzero_usage": true,
             "nonzero_vendor_cost": true,
@@ -203,27 +312,42 @@
           }
         },
         {
-          "name": "session-state event stream",
+          "name": "session-state event stream with skills and hooks (older capture, 1.0.80)",
           "origin": "live",
           "fixture": "adapter/copilot/testdata/session-state/11111111-2222-4333-8444-555555555555/events.jsonl",
           "package": "./adapter/copilot",
           "oracle": "TestSkillAndHookActivityFromSessionState",
           "discriminator": "session event record with type and data",
-          "required_anchors": ["type", "data"],
+          "required_anchors": [
+            "type",
+            "data"
+          ],
           "evidence": {
             "nonzero_usage": false,
-            "nonzero_vendor_cost": true,
+            "nonzero_vendor_cost": false,
             "joined_activity": false,
             "unattributed_activity": true,
-            "turn_context": true,
+            "turn_context": false,
             "reasoning": false
           }
         }
       ],
       "traps": [
-        {"name": "split-identity", "not_applicable": "The OTEL, session-store, and session-state surfaces share an explicit session UUID and are reconciled by that identity."},
-        {"name": "cumulative-vs-event", "package": "./adapter/copilot", "test": "TestCumulativeMetricIsNotACall"},
-        {"name": "assigned-not-accumulated", "package": "./adapter/copilot", "test": "TestProviderTotalWins"}
+        {
+          "name": "split-identity",
+          "package": "./adapter/copilot",
+          "test": "TestLive129ThreeSurfacesCountEachCallOnce"
+        },
+        {
+          "name": "cumulative-vs-event",
+          "package": "./adapter/copilot",
+          "test": "TestCumulativeMetricIsNotACall"
+        },
+        {
+          "name": "assigned-not-accumulated",
+          "package": "./adapter/copilot",
+          "test": "TestProviderTotalWins"
+        }
       ],
       "gaps": []
     },

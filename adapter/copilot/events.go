@@ -30,7 +30,7 @@ package copilot
 // `subagent.started.data.agentDescription`). None of them has a field to land
 // in. The decode is TWO-STAGE and an ALLOW-LIST at both stages: the outer
 // struct names only type/id/timestamp and keeps `data` as raw bytes, and the
-// data bytes are decoded ONLY for the two record types this reads, into structs
+// data bytes are decoded ONLY for the record types this reads, into structs
 // carrying one string each. So `data.content` is never a value in this process
 // for any record, and `data.name` is never one for any record that is not a
 // skill invocation. A field this package has not been taught about contributes
@@ -52,7 +52,6 @@ package copilot
 // size+mtime.
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -65,15 +64,26 @@ import (
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
-// The two record types this reads, and nothing else.
+// The record types that become activity, and nothing else.
+//
+// skill.invoked_ref is a skill invocation too. Since 1.0.84 the CLI writes the
+// full skill.invoked record once per session and skill body, and this short form
+// for each later invocation. The two never describe the same invocation.
 //
 // hook.start rather than hook.end: the invocation is the fact, one row per
 // firing, and a hook that never returned still fired (locally 21 starts against
 // 18 ends). Counting both would double every completed hook.
 const (
-	typeSkillInvoked = "skill.invoked"
-	typeHookStart    = "hook.start"
+	typeSkillInvoked    = "skill.invoked"
+	typeSkillInvokedRef = "skill.invoked_ref"
+	typeHookStart       = "hook.start"
 )
+
+// typeSessionStart opens each file. Only its timestamp is read. /fork copies the
+// records of the parent session, with their ids and times, behind a new
+// session.start. A record that is older than session.start is such a copy, and
+// the file of the parent session already reports it.
+const typeSessionStart = "session.start"
 
 // sessionEventLine is stage one of the decode: the envelope, with `data` left
 // as bytes. `parentId` and `agentId` are not named because nothing reads them,
@@ -99,6 +109,12 @@ type hookStartData struct {
 	HookType string `json:"hookType"`
 }
 
+// sessionEventsState marks a checkpoint of the current decoder. A checkpoint
+// without it is from a release that did not know skill.invoked_ref. Such a file
+// is read once more, and the event ids keep the known rows from counting twice.
+// Change it when the decoder learns a new record type.
+const sessionEventsState = "skill-ref"
+
 // collectSessionEvents reads one session's events.jsonl and returns its skill
 // and hook rows. The file is gated on size+mtime and otherwise re-read whole:
 // the dedup keys are the provider's own event ids, so a re-read conflict-skips
@@ -109,50 +125,53 @@ func collectSessionEvents(ctx context.Context, src adapter.Source, cp *model.Sou
 	if err != nil {
 		return adapter.Observation{}, nil // absent/unreadable: written lazily, so normal
 	}
-	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
-	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS {
+	if cp != nil && cp.Size == fi.Size() && cp.MTimeNS == fi.ModTime().UnixNano() && cp.State == sessionEventsState {
 		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
 	}
-	newCp := &model.SourceCheckpoint{
-		Tool: model.ToolCopilot, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
-	}
-
-	session := sessionOf(src)
-	fallbackTS := fi.ModTime().UTC()
-
 	f, err := os.Open(src.Path) // O_RDONLY
 	if err != nil {
 		return adapter.Observation{}, nil
 	}
 	defer f.Close()
+	// The opened file, not the one that the check above saw, gives the checkpoint.
+	if fi, err = f.Stat(); err != nil {
+		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
+	}
+	newCp := &model.SourceCheckpoint{
+		Tool: model.ToolCopilot, SourcePath: src.Path, Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano(),
+		State: sessionEventsState,
+	}
+
+	session := sessionOf(src)
+	fallbackTS := fi.ModTime().UTC()
 
 	var activity []model.ActivityEvent
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024) // a record can hold a whole tool result
-	for sc.Scan() {
-		if ctx.Err() != nil {
-			// Partial parse: no checkpoint, so the next cycle re-reads in full.
-			return adapter.Observation{Activity: activity}, ctx.Err()
-		}
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
-		}
+	var started time.Time
+	// A record can hold a whole tool result, so a line can be large.
+	skipped, err := eachLine(f, func(line []byte) error {
 		var rec sessionEventLine
 		if err := json.Unmarshal(line, &rec); err != nil {
-			continue // a malformed line is skipped, never fatal
+			return ctx.Err() // a malformed line is skipped, never fatal
 		}
-		if a, ok := toSessionActivity(rec, session, fallbackTS, src.Path); ok {
+		if rec.Type == typeSessionStart && started.IsZero() {
+			started = eventTimestamp(rec.Timestamp, time.Time{})
+		}
+		if a, ok := toSessionActivity(rec, session, fallbackTS, src.Path); ok && !a.EventTime.Before(started) {
 			activity = append(activity, a)
 		}
+		return ctx.Err()
+	})
+	if ctx.Err() != nil {
+		// Partial parse: no checkpoint, so the next cycle re-reads in full.
+		return adapter.Observation{Activity: activity}, ctx.Err()
 	}
-	if err := sc.Err(); err != nil {
+	if err != nil {
 		// The read did not complete: no checkpoint, so the next cycle retries
 		// even though size+mtime have not moved.
 		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
 	}
 
-	return adapter.Observation{Activity: activity, Checkpoint: newCp}, nil
+	return adapter.Observation{Activity: activity, Checkpoint: newCp}, skippedError(src.Path, skipped)
 }
 
 // toSessionActivity converts one envelope into a skill or hook row. Anything
@@ -170,7 +189,7 @@ func toSessionActivity(rec sessionEventLine, session string, fallbackTS time.Tim
 	var kind model.ActivityKind
 	var name string
 	switch rec.Type {
-	case typeSkillInvoked:
+	case typeSkillInvoked, typeSkillInvokedRef:
 		var d skillInvokedData
 		if err := json.Unmarshal(rec.Data, &d); err != nil {
 			return model.ActivityEvent{}, false
