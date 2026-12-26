@@ -124,7 +124,15 @@ const (
 	// its model. A process that was killed in a step never names the model, and
 	// its tokens must not be lost.
 	pendingAge = time.Hour
+
+	// stateVersion changes when an older checkpoint does not hold enough state to
+	// continue from its offset. Version 1 added the aliases and the open request.
+	stateVersion = 1
 )
+
+// maxRecord limits the memory for one line. A longer line is skipped and reported.
+// It is a variable for the tests only.
+var maxRecord = 64 << 20
 
 // Adapter reads Kimi Code session wire logs. Read-only.
 type Adapter struct{}
@@ -302,7 +310,11 @@ func readWorkspaces(root string) map[string]string {
 	}
 	out := make(map[string]string)
 	for _, name := range []string{fileWorkspace, fileProjects} {
-		b, err := os.ReadFile(filepath.Join(root, name))
+		path := filepath.Join(root, name)
+		if fi, err := os.Stat(path); err != nil || !fi.Mode().IsRegular() {
+			continue // a read of a named pipe would block for ever
+		}
+		b, err := os.ReadFile(path)
 		if err != nil {
 			continue
 		}
@@ -375,7 +387,7 @@ type wireLine struct {
 var (
 	markerUsage   = []byte(recUsage)
 	markerRequest = []byte(recRequest)
-	markerStepEnd = []byte(`"step.end"`)
+	markerStep    = []byte(`"step.`) // step.begin and step.end
 )
 
 func lineIsInteresting(raw []byte) bool {
@@ -388,6 +400,7 @@ func lineIsInteresting(raw []byte) bool {
 // nothing, changing both the reported model AND the dedup key of records the
 // full read had already keyed differently.
 type ckptState struct {
+	Version         int    `json:"version,omitempty"`          // stateVersion of the writer
 	Model           string `json:"model,omitempty"`            // last llm.request.model (the REAL id)
 	Alias           string `json:"alias,omitempty"`            // last llm.request.modelAlias
 	RequestKey      string `json:"requestKey,omitempty"`       // that request's identity
@@ -399,6 +412,11 @@ type ckptState struct {
 	// Aliases holds the last model id seen for each config alias. It is replaced,
 	// never changed in place, because pending records keep older states.
 	Aliases map[string]string `json:"aliases,omitempty"`
+	// Step is the open step as "turn.step", empty between two steps.
+	Step string `json:"step,omitempty"`
+	// Waiting marks a checkpoint whose offset is a usage record that waits for its
+	// model, and not the end of the file.
+	Waiting bool `json:"waiting,omitempty"`
 }
 
 // names reports whether the open request is the one that a usage record belongs to.
@@ -426,7 +444,7 @@ type pending struct {
 	state  ckptState // state before the record
 	alias  string
 	scope  string
-	step   int64 // from step.end; 0 until that arrives
+	step   string // the step it belongs to, empty if step.begin is missing
 }
 
 // modelWait holds the pending records of one read, in file order.
@@ -464,40 +482,48 @@ func (w *modelWait) flush(state *ckptState) {
 	w.settle(state, func(p pending) (string, bool) { return state.Aliases[p.alias], true })
 }
 
-// stepEnd applies a step.end loop event, which closes the step of the turn-scoped
-// record before it. Decoding stops at the names below: the event also holds
-// message content.
-func (w *modelWait) stepEnd(raw []byte, state *ckptState) {
-	if len(w.list) == 0 {
-		return
-	}
+// step applies a step.begin or step.end loop event. Only the end of the same step
+// names the model of a waiting record: if one step.end is missing, the next one
+// belongs to another request. Decoding stops at the names below: the event also
+// holds message content.
+func (w *modelWait) step(raw []byte, state *ckptState) {
 	var ln struct {
 		Event struct {
-			Type  string `json:"type"`
-			Step  int64  `json:"step"`
-			Model string `json:"model"`
+			Type  string          `json:"type"`
+			Turn  json.RawMessage `json:"turnId"`
+			Step  int64           `json:"step"`
+			Model string          `json:"model"`
 		} `json:"event"`
 	}
-	if json.Unmarshal(raw, &ln) != nil || ln.Event.Type != "step.end" {
+	if json.Unmarshal(raw, &ln) != nil {
 		return
 	}
-	if mdl := strings.TrimSpace(ln.Event.Model); mdl != "" {
-		w.settle(state, func(p pending) (string, bool) { return mdl, p.scope == scopeTurn && p.step == 0 })
-		return
-	}
-	for i := range w.list {
-		if p := &w.list[i]; p.scope == scopeTurn && p.step == 0 {
-			p.step = ln.Event.Step
+	id := stepID(ln.Event.Turn, ln.Event.Step)
+	switch ln.Event.Type {
+	case "step.begin":
+		state.Step = id
+	case "step.end":
+		state.Step = ""
+		if mdl := strings.TrimSpace(ln.Event.Model); mdl != "" {
+			w.settle(state, func(p pending) (string, bool) { return mdl, p.scope == scopeTurn && p.step == id })
 		}
 	}
 }
 
+// stepID joins a turn and a step. Loop events write the turn as a string and
+// turn.ended writes it as a number.
+func stepID(turn json.RawMessage, step int64) string {
+	return strings.Trim(string(turn), `"`) + "." + strconv.FormatInt(step, 10)
+}
+
 // turnEnd applies turn.ended. Nothing after it can name a model of this turn.
 func (w *modelWait) turnEnd(raw []byte, state *ckptState) {
+	state.Step = ""
 	if len(w.list) == 0 {
 		return
 	}
 	var ln struct {
+		Turn       json.RawMessage `json:"turnId"`
 		ModelSteps []struct {
 			Step  int64  `json:"step"`
 			Role  string `json:"role"`
@@ -508,7 +534,7 @@ func (w *modelWait) turnEnd(raw []byte, state *ckptState) {
 		w.settle(state, func(p pending) (string, bool) {
 			for _, s := range ln.ModelSteps {
 				// Role "subagent" names a child that ran inside the step.
-				if s.Role == "step" && p.step > 0 && s.Step == p.step && s.Model != "" {
+				if s.Role == "step" && p.scope == scopeTurn && stepID(ln.Turn, s.Step) == p.step && s.Model != "" {
 					return s.Model, true
 				}
 			}
@@ -524,12 +550,14 @@ func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Obser
 }
 
 // CollectIncremental reads only what is new since cp: an unchanged size+mtime
-// skips the file entirely; growth tail-reads from the stored offset with the
-// persisted model carry-forward; any shrink or same-size rewrite re-reads from
-// zero. Kimi does rewrite a wire log in place — a forked session is truncated
-// at a turn, and a wire-protocol migration rewrites the whole file — so the
-// shrink path is real, not theoretical; re-derived dedup keys collapse in the
-// store. A nil cp is a full read.
+// skips the file entirely, unless it holds usage that waited long enough for its
+// model; growth tail-reads from the stored offset with the persisted model
+// carry-forward; any shrink or same-size rewrite re-reads from zero, and so does
+// growth that moved the stored offset into the middle of a line. Kimi does
+// rewrite a wire log in place — a forked session is truncated at a turn, and a
+// wire-protocol migration rewrites the whole file — so the shrink path is real,
+// not theoretical; re-derived dedup keys collapse in the store. A nil cp is a
+// full read.
 func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
 	f, err := os.Open(src.Path) // read-only
 	if err != nil {
@@ -552,25 +580,25 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		start int64
 		state ckptState
 	)
+	// An old log gets no more records that could name a model.
+	settled := time.Since(fi.ModTime()) > pendingAge
 	if cp != nil {
-		if cp.Size == size && cp.MTimeNS == mtimeNS {
-			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
+		var stored ckptState
+		if json.Unmarshal([]byte(cp.State), &stored) != nil {
+			stored = ckptState{}
 		}
-		if size > cp.Size && cp.Offset >= 0 && cp.Offset <= size {
-			start = cp.Offset
-			if cp.State != "" {
-				if err := json.Unmarshal([]byte(cp.State), &state); err != nil {
-					start, state = 0, ckptState{}
-				}
-			}
-			// Older checkpoints did not retain the wire format. Re-read once
-			// so a versioned usage tail cannot be mistaken for sparse legacy data.
-			if state.ProtocolVersion == "" {
-				start, state = 0, ckptState{}
-			}
-			state.learn(state.Alias, state.Model) // checkpoints from before Aliases
+		unchanged := cp.Size == size && cp.MTimeNS == mtimeNS
+		if unchanged && !(stored.Waiting && settled) {
+			return adapter.Observation{}, nil // skip, keep stored checkpoint
+		}
+		// A checkpoint of an older adapter lacks state that the tail can need.
+		// Read the file once more: the keys are the same, so no row counts twice.
+		if (unchanged || size > cp.Size) && stored.Version == stateVersion && stored.ProtocolVersion != "" &&
+			cp.Offset >= 0 && cp.Offset <= size && endsLine(f, cp.Offset) {
+			start, state = cp.Offset, stored
 		}
 	}
+	state.Version, state.Waiting = stateVersion, false
 	if start > 0 {
 		if _, err := f.Seek(start, io.SeekStart); err != nil {
 			return adapter.Observation{}, fmt.Errorf("kimicode: seek %s: %w", src.Path, err)
@@ -593,10 +621,19 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 		if ctx.Err() != nil {
 			return adapter.Observation{Events: wait.ready()}, ctx.Err()
 		}
-		raw, rerr := r.ReadBytes('\n')
+		raw, length, rerr := readRecord(r)
 		terminated := rerr == nil
 		if rerr != nil && rerr != io.EOF {
 			return adapter.Observation{Events: wait.ready()}, fmt.Errorf("kimicode: read %s: %w", src.Path, rerr)
+		}
+		if length > int64(maxRecord) {
+			if !terminated {
+				break
+			}
+			nonempty = true
+			parseErr = errors.Join(parseErr, fmt.Errorf("kimicode: wire record of %d bytes is too long", length))
+			consumed += length
+			continue
 		}
 		if len(bytes.TrimSpace(raw)) > 0 {
 			if !terminated && !json.Valid(raw) {
@@ -613,16 +650,20 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 				} else {
 					parseErr = errors.Join(parseErr, fmt.Errorf("kimicode: malformed wire record"))
 				}
-			} else if stepEnd := typ == recLoopEvent && bytes.Contains(raw, markerStepEnd); stepEnd || typ == recTurnEnded {
+			} else if step := typ == recLoopEvent && bytes.Contains(raw, markerStep); step || typ == recTurnEnded {
 				if !json.Valid(raw) {
+					state.Step = "" // the step that it named is not known
 					parseErr = errors.Join(parseErr, fmt.Errorf("kimicode: malformed wire record"))
-				} else if stepEnd {
-					wait.stepEnd(raw, &state)
+				} else if step {
+					wait.step(raw, &state)
 				} else {
 					wait.turnEnd(raw, &state)
 				}
 			} else if typ == recTurnPrompt {
-				wait.flush(&state) // the turn before was cut off
+				// A new turn began, also if this record is damaged. The turn
+				// before was cut off if usage still waits.
+				state.Step = ""
+				wait.flush(&state)
 			} else if repeatsAccounting(typ) {
 				// Known records that carry an alias or a sum, but no usage.
 			} else if typ == "metadata" || typ == recUsage || typ == recRequest || lineIsInteresting(raw) ||
@@ -646,7 +687,8 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 					case recRequest:
 						wait.flush(&state)
 						next := requestState(ln)
-						next.ProtocolVersion, next.Aliases = state.ProtocolVersion, state.Aliases
+						next.Version, next.ProtocolVersion = state.Version, state.ProtocolVersion
+						next.Aliases, next.Step = state.Aliases, state.Step
 						next.learn(next.Alias, next.Model)
 						state = next
 						requestInvalid = false
@@ -665,7 +707,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 						if ln.AgentID != "" && !before.names(ln.Model) {
 							p := pending{
 								event: len(wait.events), offset: consumed, state: before,
-								alias: strings.TrimSpace(ln.Model), scope: ln.UsageScope,
+								alias: strings.TrimSpace(ln.Model), scope: ln.UsageScope, step: before.Step,
 							}
 							// No step names the model of a compaction or a
 							// prediction. Its alias is the only link. A changed
@@ -684,7 +726,7 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 			}
 		}
 		if terminated {
-			consumed += int64(len(raw))
+			consumed += length
 			continue
 		}
 		// Complete-but-unterminated final line: its event was emitted, but the
@@ -702,18 +744,14 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 	if nonempty && !recognized {
 		return adapter.Observation{}, fmt.Errorf("kimicode: wire %w: no recognized record anchors", adapter.ErrSourceFormat)
 	}
-	if len(wait.list) > 0 && time.Since(mtime) > pendingAge {
+	if settled {
 		wait.flush(&state)
 	}
 	if len(wait.list) > 0 {
-		// Resume at the first waiting record. The stored size ends there too, so
-		// the next pass does not take the file for an unchanged one.
+		// Resume at the first waiting record.
 		first, aliases := wait.list[0], state.Aliases
-		size, consumed, state = first.offset, first.offset, first.state
-		state.Aliases = aliases
-		if cp != nil && cp.Offset == consumed && cp.Size == size {
-			return adapter.Observation{}, parseErr // still waiting: keep the stored checkpoint
-		}
+		consumed, state = first.offset, first.state
+		state.Aliases, state.Waiting = aliases, true
 	}
 	newState, err := json.Marshal(state)
 	if err != nil {
@@ -726,6 +764,38 @@ func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *mode
 			Size: size, MTimeNS: mtimeNS, Offset: consumed, State: string(newState),
 		},
 	}, parseErr
+}
+
+// readRecord returns the next line and its length. It reads a line above maxRecord
+// to its end but does not keep it.
+func readRecord(r *bufio.Reader) (raw []byte, length int64, err error) {
+	for {
+		part, err := r.ReadSlice('\n')
+		length += int64(len(part))
+		if length <= int64(maxRecord) {
+			raw = append(raw, part...)
+		} else {
+			raw = nil
+		}
+		if err != bufio.ErrBufferFull {
+			return raw, length, err
+		}
+	}
+}
+
+// endsLine reports whether offset follows a complete line. A stored offset always
+// does, unless Kimi wrote the file again.
+func endsLine(f io.ReadSeeker, offset int64) bool {
+	if offset == 0 {
+		return true
+	}
+	var b [1]byte
+	if _, err := f.Seek(offset-1, io.SeekStart); err != nil {
+		return false
+	}
+	_, err := io.ReadFull(f, b[:])
+	_, back := f.Seek(0, io.SeekStart)
+	return err == nil && back == nil && b[0] == '\n'
 }
 
 // repeatsAccounting reports the records that carry a modelAlias or usage key but
