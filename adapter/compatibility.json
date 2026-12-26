@@ -669,20 +669,187 @@
     {
       "tool": "kimi-code",
       "harness": "Kimi Code",
-      "version": "0.36.1 (protocol 1.5)",
-      "captured_at": "2026-09-12T16:14:11.844522Z",
+      "version": "2.11.0 (protocol 1.5)",
+      "captured_at": "2026-12-26T18:50:47Z",
       "goos": "linux",
       "goarch": "amd64",
       "status": "ready",
       "recipe": [
-        "Two bounded noninteractive arithmetic samples using an existing local endpoint; second run resumes the same session. Tools disabled; 58-second process timeout; no new account or global config edits.",
-        "Freeze both actual source states; preserve original IDs, counter values, model identifiers, timestamps and record order. Replay prefix, repeat, real growth and idle collection in a temporary ledger.",
-        "Remove, rename, null and change types of required anchors; verify ErrSourceFormat with no checkpoint. Preserve legacy sparse/zero records and partial EOF. See owning capture.json for hashes and exact checks."
+        "Install @moonshot-ai/kimi-code@2.11.0 from npm into a new directory. Use an empty HOME, empty XDG directories, and a working directory with one small text file. Write a config.toml with one openai provider that points to a local proxy, and two model aliases (deepseek-v4.1-flash:cloud and glm-5.3-flash:cloud on Ollama). The proxy logs only token counters.",
+        "Run kimi -p '<read the file with the Read tool>', then kimi -S <session> -m <second alias> -p '<short prompt>', then the same session with the first alias, max_context_size 26000 and compaction_trigger_ratio 0.5, which starts an automatic compaction. Copy the wire log after each run.",
+        "In another empty home, run a prompt that starts one Agent call. Repeat a short prompt through a relay that removes the cache count, and one that removes all usage. Run the first two prompts with 2.5.3, 2.6.0 and 2.8.0.",
+        "Replay each state in a temporary ledger, poll after every record, and compare each event with the proxy log. See live-2.11.0/capture.json for hashes and server counters."
       ],
-      "sanitization": "Content fields omitted through an accounting allow-list; original counters, times, models, record ordering, schema, and stable identities preserved exactly. Exact source/fixture hashes and raw replay identity proof are recorded in adapter/kimicode/testdata/live-2026-09-12/capture.json.",
+      "sanitization": "Record order, types, random IDs, timestamps, model names and counters are real. Text is replaced by a placeholder. Tool schemas, paths, hashes and snapshots are removed. The project catalog has a neutral path and project ID. The 0.36.1 fixture keeps its earlier accounting allow-list; its proof is in live-2026-09-12/capture.json.",
       "surfaces": [
         {
-          "name": "wire event JSONL",
+          "name": "wire event JSONL (2.11.0)",
+          "origin": "live",
+          "fixture": "adapter/kimicode/testdata/live-2.11.0/compacted.jsonl",
+          "package": "./adapter/kimicode",
+          "oracle": "TestLive2110ReplayAndGrowth",
+          "discriminator": "usage.record with agentId and no llm.request; the model comes from the next step.end",
+          "required_anchors": [
+            "type",
+            "metadata.protocol_version",
+            "metadata.created_at",
+            "usage.record.agentId",
+            "usage.record.usage",
+            "usage.inputOther",
+            "usage.output",
+            "usage.inputCacheCreation",
+            "usage.inputCacheRead when the provider reports it",
+            "step.end.model"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "subagent wire logs (2.11.0)",
+          "origin": "live",
+          "fixture": "adapter/kimicode/testdata/live-2.11.0/subagent-main.jsonl",
+          "package": "./adapter/kimicode",
+          "oracle": "TestLive2110SubagentCountsOnce",
+          "discriminator": "subagent.completed.usage in the parent log repeats the subagent's own log",
+          "required_anchors": [
+            "type",
+            "metadata.protocol_version",
+            "metadata.created_at",
+            "usage.record.agentId",
+            "usage.record.usage",
+            "usage.inputOther",
+            "usage.output",
+            "usage.inputCacheCreation",
+            "usage.inputCacheRead when the provider reports it",
+            "step.end.model"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "wire event JSONL without a cache count (2.11.0)",
+          "origin": "live",
+          "fixture": "adapter/kimicode/testdata/live-2.11.0/cache-unreported.jsonl",
+          "package": "./adapter/kimicode",
+          "oracle": "TestUnreportedCounters",
+          "discriminator": "usage without inputCacheRead",
+          "required_anchors": [
+            "type",
+            "metadata.protocol_version",
+            "metadata.created_at",
+            "usage.record.agentId",
+            "usage.record.usage",
+            "usage.inputOther",
+            "usage.output",
+            "usage.inputCacheCreation",
+            "usage.inputCacheRead when the provider reports it"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "wire event JSONL (written by 2.8.0)",
+          "origin": "live",
+          "fixture": "adapter/kimicode/testdata/live-2.8.0.jsonl",
+          "package": "./adapter/kimicode",
+          "oracle": "TestLiveModelByWriterVersion",
+          "discriminator": "the model comes from turn.ended.modelSteps",
+          "required_anchors": [
+            "type",
+            "metadata.protocol_version",
+            "metadata.created_at",
+            "usage.record.agentId",
+            "usage.record.usage",
+            "usage.inputOther",
+            "usage.output",
+            "usage.inputCacheCreation",
+            "usage.inputCacheRead when the provider reports it",
+            "turn.ended.modelSteps"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "wire event JSONL (written by 2.6.0)",
+          "origin": "live",
+          "fixture": "adapter/kimicode/testdata/live-2.6.0.jsonl",
+          "package": "./adapter/kimicode",
+          "oracle": "TestLiveModelByWriterVersion",
+          "discriminator": "no record names the model; it stays unknown",
+          "required_anchors": [
+            "type",
+            "metadata.protocol_version",
+            "metadata.created_at",
+            "usage.record.agentId",
+            "usage.record.usage",
+            "usage.inputOther",
+            "usage.output",
+            "usage.inputCacheCreation",
+            "usage.inputCacheRead when the provider reports it"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "wire event JSONL (written by 2.5.3)",
+          "origin": "live",
+          "fixture": "adapter/kimicode/testdata/live-2.5.3.jsonl",
+          "package": "./adapter/kimicode",
+          "oracle": "TestLiveModelByWriterVersion",
+          "discriminator": "usage.record with agentId, after its llm.request",
+          "required_anchors": [
+            "type",
+            "metadata.protocol_version",
+            "metadata.created_at",
+            "usage.record.agentId",
+            "usage.record.usage",
+            "usage.inputOther",
+            "usage.output",
+            "usage.inputCacheCreation",
+            "usage.inputCacheRead when the provider reports it",
+            "llm.request.model"
+          ],
+          "evidence": {
+            "nonzero_usage": true,
+            "nonzero_vendor_cost": false,
+            "joined_activity": false,
+            "unattributed_activity": false,
+            "turn_context": false,
+            "reasoning": false
+          }
+        },
+        {
+          "name": "wire event JSONL (written by 0.36.1)",
           "origin": "live",
           "fixture": "adapter/kimicode/testdata/live-2026-09-12",
           "package": "./adapter/kimicode",
@@ -712,12 +879,13 @@
       "traps": [
         {
           "name": "split-identity",
-          "not_applicable": "A usage.record joins to the nearest prior llm.request in the same agent stream; the fixture pins that explicit ordering rule."
+          "package": "./adapter/kimicode",
+          "test": "TestUsageWaitsForItsModel"
         },
         {
           "name": "cumulative-vs-event",
           "package": "./adapter/kimicode",
-          "test": "TestStepEndUsageIsNotCountedTwice"
+          "test": "TestLive2110SubagentCountsOnce"
         },
         {
           "name": "assigned-not-accumulated",

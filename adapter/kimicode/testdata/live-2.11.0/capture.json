@@ -1,0 +1,35 @@
+{
+  "writer_version": "2.11.0",
+  "capture_platform": "linux/x86_64",
+  "transport": "openai-compatible, local model server",
+  "wire_protocol_version": "1.5",
+  "entry_sha256": "b4b085fa27eb02f8917804cf4ce614ecaac916fea847e72b04f2dbec3727f71c",
+  "recipe": "Noninteractive runs in an empty home with two model aliases. Main session: a turn that reads one small file, a resume with the other alias, and a resume with a small context window that starts an automatic compaction. Second session: one Agent call that starts a subagent. Two more sessions talk to a relay that removes counters from the server's answer. Older writers ran the first two prompts of the main session.",
+  "sanitization": "All records keep their order, type, IDs, times, models and counters. Text is replaced by a placeholder. Tool schemas, paths, hashes and snapshots are removed. The project catalog has a neutral path and project ID.",
+  "captures": [
+    {"fixture": "before.jsonl", "ended_utc": "2026-12-26T18:47:00.776Z", "source_records": 24, "source_sha256": "c593b45e1bd3b2774a2eda37d40cd19ff9c3469c083c5dbaeafc6a4e437eca4a"},
+    {"fixture": "after.jsonl", "ended_utc": "2026-12-26T18:47:03.570Z", "source_records": 35, "source_sha256": "e4368cfff80242efe538b2b9accecd3a1cc8ddd3ec6a2314aebee12cc7433192"},
+    {"fixture": "compacted.jsonl", "ended_utc": "2026-12-26T18:50:47.066Z", "source_records": 52, "source_sha256": "fa2cffe1e9a0168b7a8378aff67373b859e7ee3a8a926eb5b2ec6bb7a8278e34"},
+    {"fixture": "subagent-main.jsonl", "ended_utc": "2026-12-26T18:47:16.219Z", "source_records": 27, "source_sha256": "feef55f7408f7759fb821a537aff29657113de23ba9e8647956946cd3b6f8f14"},
+    {"fixture": "subagent-agent-0.jsonl", "ended_utc": "2026-12-26T18:47:15.396Z", "source_records": 22, "source_sha256": "57ad1b7bc228fa141461923820d12e9b1419d3afbe39b454dbe10453757bdc15"},
+    {"fixture": "cache-unreported.jsonl", "note": "The relay removed prompt_tokens_details from the answer.", "source_records": 19, "source_sha256": "6a830f3f729c60787cabe8e54438dd326ba93581d5cfea87ddafbf6c936ba075"},
+    {"fixture": "usage-unreported.jsonl", "note": "The relay removed the usage object. The writer estimated 22141 input and 18 output tokens. The server counted 13717 and 3.", "source_records": 19, "source_sha256": "47277b27345e85683b3483b4ce1401a713eecfd5efa03768e1fd6c77848f218b"}
+  ],
+  "older_writers": [
+    {"fixture": "../live-2.5.3.jsonl", "writer_version": "2.5.3", "source_sha256": "a7b1b019d676b35775b35afd35f10a1c5e3096c7ade166768054430542d46879"},
+    {"fixture": "../live-2.6.0.jsonl", "writer_version": "2.6.0", "source_sha256": "190ff039949bbb3bbb7c07d7acbd566342e17023704fd3ce61ea7d4d57f6a8e8"},
+    {"fixture": "../live-2.8.0.jsonl", "writer_version": "2.8.0", "source_sha256": "bfd3fa5dbf136105a5fe3bf0712d13152b4714f2039c7c3c96e10422f2f21347"}
+  ],
+  "server_counters": {
+    "columns": ["prompt_tokens", "cached_tokens", "completion_tokens", "total_tokens"],
+    "main_session": [[13725, 2944, 39, 13764], [13782, 13696, 4, 13786], [13497, 0, 3, 13500], [14885, 13824, 350, 15235], [14793, 13440, 3, 14796]],
+    "subagent_session": [[13742, 13440, 170, 13912], [5835, 0, 112, 5947], [5965, 5760, 4, 5969], [14012, 13696, 4, 14016]]
+  },
+  "writer_changes": {
+    "2.1.0": "subagent.completed is stored with a usage sum",
+    "2.5.0": "projects.json replaces workspaces.json; usage.inputCacheRead is omitted when the provider does not report it",
+    "2.6.0": "llm.request is no longer written",
+    "2.7.3": "turn.ended has modelSteps",
+    "2.10.1": "step.end has the model; missing usage is estimated and marked with usage.source"
+  }
+}
