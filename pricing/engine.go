@@ -2,90 +2,108 @@ package pricing
 
 import (
 	"context"
-	"crypto/sha256"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
-// RefreshURL is the upstream LiteLLM price table. Hardcoded on purpose: the
-// config exposes only an off switch and per-model overrides, which already
-// cover the air-gapped and the disagrees-with-the-table cases without turning
-// the price feed into an arbitrary user-controlled fetch target.
+// RefreshURL is the upstream LiteLLM price table URL.
 const RefreshURL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 
+// ModelsDevURL is the upstream Models.dev price catalog URL.
 const ModelsDevURL = "https://models.dev/api.json"
 
 const (
-	// cacheFile is the refreshed table's name inside the data dir.
-	cacheFile          = "prices-litellm.json"
-	modelsDevCacheFile = "prices-modelsdev.json"
-	// refreshInterval throttles the network fetch: a cache younger than this
-	// is reused untouched, so a caller may invoke Refresh every cycle.
-	refreshInterval = 24 * time.Hour
-	// refreshTimeout bounds the whole fetch. Pricing is best-effort; it must
-	// never hold a collection cycle open.
-	refreshTimeout = 10 * time.Second
-	// maxTableBytes caps the download. Upstream is ~1.7MB; this is headroom,
-	// not a target.
-	maxTableBytes = 32 << 20
+	cacheFile          = "prices-litellm.tsv"
+	modelsDevCacheFile = "prices-modelsdev.tsv"
+	legacyCacheFile    = "prices-litellm.json"
+	refreshInterval    = 24 * time.Hour
+	refreshTimeout     = 10 * time.Second
+	maxTableBytes      = 32 << 20
+	maxMemo            = 4096
 )
 
-// nowFn is the clock seam used to date a refreshed table (tests pin it).
-var nowFn = func() time.Time { return time.Now().UTC() }
+//go:embed data/litellm.tsv
+var litellmRows string
+
+//go:embed data/modelsdev.tsv
+var modelsDevRows string
+
+var (
+	defaultEmbedded          = newTable("embedded", rows(litellmRows), false)
+	defaultModelsDevEmbedded = newTable("embedded-modelsdev", rows(modelsDevRows), true)
+	defaultHTTPClient        = &http.Client{Timeout: refreshTimeout}
+	defaultEmbeddedRevision  = buildRevision(ladder{nil, nil, nil, defaultEmbedded, defaultModelsDevEmbedded})
+	nowFn                    = func() time.Time { return time.Now().UTC() }
+)
+
+func today() string { return nowFn().UTC().Format("2006-01-02") }
 
 // Options configures the pricing engine.
 type Options struct {
-	// DataDir holds the refreshed table's cache. Empty disables both reading
-	// the cache and refreshing it, leaving overrides plus the embedded floor.
-	DataDir string
-	// Refresh enables the runtime refresh (config pricing.refresh, default
-	// true). It gates the network only: an existing cache is still read.
-	Refresh bool
-	// Overrides are per-model rates that beat every table.
+	DataDir   string
+	Refresh   bool
 	Overrides map[string]Rates
 }
 
-// Engine resolves charges through the ladder. It is safe for concurrent use:
-// Refresh swaps the middle rung under a write lock while Price reads it.
+// Engine resolves charges through the price ladder and is safe for concurrent use.
 type Engine struct {
-	overrides         *Table
-	embedded          *Table
-	modelsDevEmbedded *Table
+	overrides, embedded, modelsDevEmbedded *Table
 
 	mu                   sync.RWMutex
 	refreshed            *Table
-	revision             string
 	modelsDevRefreshed   *Table
 	modelsDevLastAttempt time.Time
+	memo                 *memo
 
-	dataDir string
-	refresh bool
-	client  *http.Client
-	// url is RefreshURL in production. It is a field, not a constant read, only
-	// so tests can point the fetch at a local server; nothing outside this
-	// package can change where prices come from.
-	url          string
-	modelsDevURL string
+	dataDir, url, modelsDevURL string
+	refresh                    bool
+	client                     *http.Client
 }
 
-// New loads embedded tables and local caches without touching the network.
-// Models.dev uses only a fresh valid cache; otherwise its embedded table serves.
+type ladder [5]*Table
+
+type memo struct {
+	ladder
+	hits     map[[2]string][]hit
+	revision string
+}
+
+type hit struct {
+	Rates
+	source, long string
+	merged       *hit
+}
+
+func newHit(r Rates, source string) hit {
+	if r.Free {
+		source += "+free"
+	}
+	return hit{Rates: r, source: source, long: source + longContextStamp}
+}
+
+func newTable(prefix string, text rows, scoped bool) *Table {
+	date, _ := text.head()
+	return &Table{Source: prefix + "-" + date, ProviderScoped: scoped, rows: text}
+}
+
+// New loads local caches without network requests.
 func New(opt Options) *Engine {
 	e := &Engine{
-		embedded:          embeddedTable(),
-		modelsDevEmbedded: embeddedModelsDevTable(),
-		dataDir:           opt.DataDir,
-		refresh:           opt.Refresh,
-		client:            &http.Client{Timeout: refreshTimeout},
-		url:               RefreshURL,
-		modelsDevURL:      ModelsDevURL,
+		embedded: defaultEmbedded, modelsDevEmbedded: defaultModelsDevEmbedded,
+		dataDir: opt.DataDir, refresh: opt.Refresh, client: defaultHTTPClient,
+		url: RefreshURL, modelsDevURL: ModelsDevURL,
 	}
 	if len(opt.Overrides) > 0 {
 		models := make(map[string]Rates, len(opt.Overrides))
@@ -98,148 +116,242 @@ func New(opt Options) *Engine {
 			e.overrides = &Table{Source: SourceOverride, Models: models}
 		}
 	}
-	if t, err := loadCache(opt.DataDir); err == nil {
-		e.refreshed = t
+	if opt.DataDir == "" {
+		return e
 	}
-	if opt.DataDir != "" && fresh(filepath.Join(opt.DataDir, modelsDevCacheFile)) {
-		if data, err := os.ReadFile(filepath.Join(opt.DataDir, modelsDevCacheFile)); err == nil {
-			e.modelsDevRefreshed, _ = decodeModelsDevSnapshot(data, "modelsdev")
+	if data, err := os.ReadFile(filepath.Join(opt.DataDir, cacheFile)); err == nil {
+		e.refreshed = newTable("litellm", rows(data), false)
+	} else if data, err := os.ReadFile(filepath.Join(opt.DataDir, legacyCacheFile)); err == nil {
+		e.refreshed = legacyTable(data)
+	}
+	if path := filepath.Join(opt.DataDir, modelsDevCacheFile); fresh(path) {
+		if data, err := os.ReadFile(path); err == nil {
+			e.modelsDevRefreshed = newTable("modelsdev", rows(data), true)
 		}
 	}
-	e.revision = priceRevision(e.overrides, e.refreshed, e.modelsDevRefreshed, e.embedded, e.modelsDevEmbedded)
 	return e
 }
 
-// Revision identifies the loaded rates. Collectors use it
-// to retry older unpriced usage only when the pricing information changes.
+func legacyTable(data []byte) *Table {
+	var doc struct {
+		Meta   struct{ Fetched string }   `json:"_meta"`
+		Models map[string]json.RawMessage `json:"models"`
+	}
+	if json.Unmarshal(data, &doc) != nil {
+		return nil
+	}
+	if doc.Meta.Fetched == "" {
+		doc.Meta.Fetched = "unknown"
+	}
+	return newTable("litellm", pack(doc.Meta.Fetched, decodeModels(doc.Models)), false)
+}
+
+func (e *Engine) rungs() ladder {
+	return ladder{e.overrides, e.refreshed, e.modelsDevRefreshed, e.embedded, e.modelsDevEmbedded}
+}
+
+func (e *Engine) remember(l ladder, save func(*memo)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.memo == nil || e.memo.ladder != l || len(e.memo.hits) >= maxMemo {
+		e.memo = &memo{ladder: l, hits: make(map[[2]string][]hit)}
+	}
+	save(e.memo)
+}
+
+func (e *Engine) recall() (ladder, *memo) {
+	l := e.rungs()
+	if e.memo == nil || e.memo.ladder != l {
+		return l, nil
+	}
+	return l, e.memo
+}
+
+func buildRevision(l ladder) string {
+	revision := "prices-v2"
+	for _, t := range l {
+		digest := "-"
+		if t != nil && t.rows == "" {
+			for _, r := range t.Models {
+				for _, rate := range r.cells() {
+					if math.IsNaN(*rate) || math.IsInf(*rate, 0) {
+						return ""
+					}
+				}
+			}
+			t = newTable("", pack("", t.Models), false)
+		}
+		if t != nil {
+			_, digest = t.rows.head()
+		}
+		revision += "-" + digest[:min(len(digest), 16)]
+	}
+	return revision
+}
+
+// Revision identifies the loaded rates, ignoring fetch dates.
 func (e *Engine) Revision() string {
 	if e == nil {
 		return ""
 	}
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.revision
-}
-
-func priceRevision(tables ...*Table) string {
-	// A fetch date changes provenance, not rates. Including it would restart
-	// an unfinished historical pass every day even for identical prices.
-	rates := make([]map[string]Rates, len(tables))
-	for i, table := range tables {
-		if table != nil {
-			rates[i] = table.Models
-		}
+	l, m := e.recall()
+	var rev string
+	if m != nil {
+		rev = m.revision
 	}
-	data, err := json.Marshal(rates)
-	if err != nil {
-		return "" // invalid programmatic rates cannot identify a sync pass
-	}
-	return fmt.Sprintf("prices-v1-%x", sha256.Sum256(data))
-}
-
-// tables returns the ladder in priority order, skipping absent rungs.
-func (e *Engine) tables() []*Table {
-	e.mu.RLock()
-	refreshed := e.refreshed
-	modelsDev := e.modelsDevRefreshed
 	e.mu.RUnlock()
-
-	out := make([]*Table, 0, 5)
-	for _, t := range []*Table{e.overrides, refreshed, modelsDev, e.embedded, e.modelsDevEmbedded} {
-		if t != nil && len(t.Models) > 0 {
-			out = append(out, t)
-		}
+	if rev != "" {
+		return rev
 	}
-	return out
+	if l == (ladder{nil, nil, nil, defaultEmbedded, defaultModelsDevEmbedded}) {
+		return defaultEmbeddedRevision
+	}
+	if rev = buildRevision(l); rev == "" {
+		return ""
+	}
+	e.remember(l, func(m *memo) { m.revision = rev })
+	return rev
+}
+
+func (e *Engine) hits(provider, name string) []hit {
+	key := [2]string{provider, name}
+	e.mu.RLock()
+	l, m := e.recall()
+	var hits []hit
+	var ok bool
+	if m != nil {
+		hits, ok = m.hits[key]
+	}
+	e.mu.RUnlock()
+	if ok {
+		return hits
+	}
+	for i, t := range l {
+		r, ok := t.Lookup(provider, name)
+		if !ok {
+			continue
+		}
+		h := newHit(r, t.Source)
+		if i == 0 {
+			for _, low := range l[1:] {
+				if base, ok := low.Lookup(provider, name); ok {
+					merged := newHit(r.fill(base), t.Source+"+"+low.Source)
+					h.merged = &merged
+					break
+				}
+			}
+		}
+		hits = append(hits, h)
+	}
+	e.remember(l, func(m *memo) { m.hits[[2]string{strings.Clone(provider), strings.Clone(name)}] = hits })
+	return hits
+}
+
+// Price resolves a charge against the price ladder in micro-USD.
+func (e *Engine) Price(c Charge) (int64, string, bool) {
+	if e == nil {
+		return 0, "", false
+	}
+	return price(e.hits(c.Provider, c.Model), &c)
+}
+
+func price(hits []hit, c *Charge) (int64, string, bool) {
+	for i := range hits {
+		h := &hits[i]
+		micro := h.cost(c)
+		if h.merged != nil {
+			if m := h.merged.cost(c); m != micro {
+				h, micro = h.merged, m
+			}
+		}
+		switch {
+		case h.Free:
+			return 0, h.source, true
+		case micro == 0 && c.Tokens() > 0:
+			continue
+		case h.longApplies(*c):
+			return micro, h.long, true
+		}
+		return micro, h.source, true
+	}
+	return 0, "", false
+}
+
+// PriceEvent prices a usage event (satisfies collect.Pricer).
+func (e *Engine) PriceEvent(ev model.UsageEvent) (int64, string, bool) {
+	return e.Price(ChargeFor(ev))
+}
+
+// PriceStoredEvent prices an event without relying on transient CacheTTL splits.
+func (e *Engine) PriceStoredEvent(ev model.UsageEvent) (int64, string, bool) {
+	if e == nil {
+		return 0, "", false
+	}
+	c := ChargeFor(ev)
+	hits := e.hits(c.Provider, c.Model)
+	c.CacheWrite5m, c.CacheWrite1h = ev.CacheCreationTokens, 0
+	cost, source, ok := price(hits, &c)
+	if !ok || ev.CacheCreationTokens == 0 {
+		return cost, source, ok
+	}
+	c.CacheWrite5m, c.CacheWrite1h = 0, ev.CacheCreationTokens
+	if other, otherSource, ok := price(hits, &c); !ok || cost != other || source != otherSource {
+		return 0, "", false
+	}
+	return cost, source, true
 }
 
 // Refresh independently updates the LiteLLM and Models.dev feeds when due.
-// Disabled refresh or an empty data dir prevents all downloads. Models.dev
-// attempts at most once per 24 hours per engine, reuses a fresh cache across
-// restarts, and falls back to its embedded snapshot on download/parse failure.
-// LiteLLM retains its last loaded table on failure. Errors do not stop pricing.
 func (e *Engine) Refresh(ctx context.Context) error {
 	if e == nil || !e.refresh || e.dataDir == "" {
 		return nil
 	}
-	// Each source gets its own attempt; a failed feed must not block the other.
-	return errors.Join(e.refreshLiteLLM(ctx), e.refreshModelsDev(ctx))
+	var lite, dev error
+	if !fresh(filepath.Join(e.dataDir, cacheFile)) {
+		lite = e.pull(ctx, e.url, "litellm", cacheFile, litellmRates, &e.refreshed)
+	}
+	if e.modelsDevDue() {
+		if dev = e.pull(ctx, e.modelsDevURL, "modelsdev", modelsDevCacheFile, modelsDevRates, &e.modelsDevRefreshed); dev != nil {
+			dev = fmt.Errorf("pricing: models.dev refresh: %w", dev)
+		}
+	}
+	return errors.Join(lite, dev)
 }
 
-func (e *Engine) refreshLiteLLM(ctx context.Context) error {
-	if fresh(filepath.Join(e.dataDir, cacheFile)) {
-		return nil
-	}
-
-	data, err := e.fetch(ctx)
-	if err != nil {
-		return err
-	}
-	raw, err := decodeUpstream(data)
-	if err != nil {
-		return err
-	}
-	doc := snapshotDoc{Models: raw}
-	doc.Meta.Source = e.url
-	doc.Meta.Fetched = nowFn().Format("2006-01-02")
-
-	encoded, err := json.Marshal(doc)
-	if err != nil {
-		return fmt.Errorf("pricing: encode refreshed table: %w", err)
-	}
-	table, err := decodeSnapshot(encoded, "litellm")
-	if err != nil {
-		return err
-	}
-
+func (e *Engine) modelsDevDue() bool {
 	e.mu.Lock()
-	e.refreshed = table
-	e.revision = priceRevision(e.overrides, table, e.modelsDevRefreshed, e.embedded, e.modelsDevEmbedded)
-	e.mu.Unlock()
-
-	return writeCache(e.dataDir, encoded)
-}
-
-func (e *Engine) refreshModelsDev(ctx context.Context) error {
-	if e.modelsDevURL == "" {
-		return nil
-	}
-	e.mu.Lock()
+	defer e.mu.Unlock()
 	now := nowFn()
-	if (!e.modelsDevLastAttempt.IsZero() && now.Sub(e.modelsDevLastAttempt) < refreshInterval) ||
+	if e.modelsDevURL == "" || (!e.modelsDevLastAttempt.IsZero() && now.Sub(e.modelsDevLastAttempt) < refreshInterval) ||
 		(e.modelsDevRefreshed != nil && fresh(filepath.Join(e.dataDir, modelsDevCacheFile))) {
-		e.mu.Unlock()
-		return nil
+		return false
 	}
 	e.modelsDevLastAttempt = now
-	e.mu.Unlock()
+	return true
+}
 
-	data, err := e.fetchURL(ctx, e.modelsDevURL)
+func (e *Engine) pull(ctx context.Context, url, prefix, file string, decode func([]byte) (map[string]Rates, error), rung **Table) error {
+	data, err := e.fetch(ctx, url)
+	var models map[string]Rates
 	if err == nil {
-		data, err = modelsDevSnapshot(data)
-	}
-	var table *Table
-	if err == nil {
-		table, err = decodeModelsDevSnapshot(data, "modelsdev")
+		models, err = decode(data)
 	}
 	e.mu.Lock()
-	// A failed or invalid refresh uses the embedded Models.dev snapshot.
-	// The last good file stays intact, but stale cache data is not promoted.
-	e.modelsDevRefreshed = table
-	e.revision = priceRevision(e.overrides, e.refreshed, table, e.embedded, e.modelsDevEmbedded)
-	e.mu.Unlock()
 	if err != nil {
-		return fmt.Errorf("pricing: models.dev refresh: %w", err)
+		if rung == &e.modelsDevRefreshed {
+			*rung = nil
+		}
+		e.mu.Unlock()
+		return err
 	}
-	return writePriceCache(e.dataDir, modelsDevCacheFile, data)
+	text := pack(today(), models)
+	*rung = newTable(prefix, text, rung == &e.modelsDevRefreshed)
+	e.mu.Unlock()
+	return writeCache(e.dataDir, file, string(text))
 }
 
-// fetch downloads the upstream table with a bounded body and timeout.
-func (e *Engine) fetch(ctx context.Context) ([]byte, error) {
-	return e.fetchURL(ctx, e.url)
-}
-
-func (e *Engine) fetchURL(ctx context.Context, url string) ([]byte, error) {
+func (e *Engine) fetch(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("pricing: build refresh request: %w", err)
@@ -257,63 +369,31 @@ func (e *Engine) fetchURL(ctx context.Context, url string) ([]byte, error) {
 		return nil, fmt.Errorf("pricing: read price table: %w", err)
 	}
 	if len(data) > maxTableBytes {
-		return nil, fmt.Errorf("pricing: price table exceeds size limit")
+		return nil, errors.New("pricing: price table exceeds size limit")
 	}
 	return data, nil
 }
 
-// fresh reports whether the cache file exists and is younger than
-// refreshInterval, i.e. whether the network fetch can be skipped.
 func fresh(path string) bool {
 	fi, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return nowFn().Sub(fi.ModTime()) < refreshInterval
+	return err == nil && nowFn().Sub(fi.ModTime()) < refreshInterval
 }
 
-// loadCache reads the previously refreshed table from the data dir.
-func loadCache(dataDir string) (*Table, error) {
-	if dataDir == "" {
-		return nil, fmt.Errorf("pricing: no data dir")
+func writeCache(dir, name, text string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("pricing: create data dir %s: %w", dir, err)
 	}
-	data, err := os.ReadFile(filepath.Join(dataDir, cacheFile))
-	if err != nil {
-		return nil, err
-	}
-	return decodeSnapshot(data, "litellm")
-}
-
-// writeCache stores the refreshed table atomically: a torn write would poison
-// every later startup, and the ladder has no way to tell a truncated cache from
-// a genuinely small one.
-func writeCache(dataDir string, data []byte) error {
-	return writePriceCache(dataDir, cacheFile, data)
-}
-
-func writePriceCache(dataDir, filename string, data []byte) error {
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return fmt.Errorf("pricing: create data dir %s: %w", dataDir, err)
-	}
-	tmp, err := os.CreateTemp(dataDir, filename+".tmp*")
+	tmp, err := os.CreateTemp(dir, name+".tmp*")
 	if err != nil {
 		return fmt.Errorf("pricing: create price cache: %w", err)
 	}
-	name := tmp.Name()
-	defer os.Remove(name) // no-op once the rename succeeded
-
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(text)
+	if err = errors.Join(err, tmp.Close()); err == nil {
+		err = os.Rename(tmp.Name(), filepath.Join(dir, name))
+	}
+	if err != nil {
 		return fmt.Errorf("pricing: write price cache: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("pricing: close price cache: %w", err)
-	}
-	if err := os.Chmod(name, 0o600); err != nil {
-		return fmt.Errorf("pricing: chmod price cache: %w", err)
-	}
-	if err := os.Rename(name, filepath.Join(dataDir, filename)); err != nil {
-		return fmt.Errorf("pricing: install price cache: %w", err)
 	}
 	return nil
 }
