@@ -119,13 +119,13 @@ func New(opt Options) *Engine {
 	if opt.DataDir == "" {
 		return e
 	}
-	if data, err := os.ReadFile(filepath.Join(opt.DataDir, cacheFile)); err == nil {
+	if data, err := os.ReadFile(filepath.Join(opt.DataDir, cacheFile)); err == nil && rows(data).valid() {
 		e.refreshed = newTable("litellm", rows(data), false)
 	} else if data, err := os.ReadFile(filepath.Join(opt.DataDir, legacyCacheFile)); err == nil {
 		e.refreshed = legacyTable(data)
 	}
 	if path := filepath.Join(opt.DataDir, modelsDevCacheFile); fresh(path) {
-		if data, err := os.ReadFile(path); err == nil {
+		if data, err := os.ReadFile(path); err == nil && rows(data).valid() {
 			e.modelsDevRefreshed = newTable("modelsdev", rows(data), true)
 		}
 	}

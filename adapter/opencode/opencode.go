@@ -513,8 +513,9 @@ const oldParts = `SELECT p.message_id,0,p.id,json_valid(p.data) IS NOT 1,p.id,p.
 
 func collectActivity(ctx context.Context, tx *sql.Tx, src adapter.Source, events []model.UsageEvent, ids []int64, modern bool, parts ...string) (calls []model.ActivityEvent, err error) {
 	raw, _ := json.Marshal(ids)
+	v2 := len(parts) > 0 && parts[0] != ""
 	query := oldParts
-	if len(parts) > 0 && parts[0] != "" {
+	if v2 {
 		query = parts[0]
 	}
 	rows, err := tx.QueryContext(ctx, query+" ORDER BY 1,2,3", string(raw))
@@ -531,9 +532,8 @@ func collectActivity(ctx context.Context, tx *sql.Tx, src adapter.Source, events
 	var usage map[string]*model.UsageEvent
 	var current string
 	var msg, id, name sql.NullString
-	var discard any
+	var discard, ts any
 	var bad bool
-	var ts sql.NullInt64
 	start, seq := 0, 0
 	finish := func() {
 		for i := start; i < len(calls); i++ {
@@ -544,6 +544,14 @@ func collectActivity(ctx context.Context, tx *sql.Tx, src adapter.Source, events
 		if rows.Scan(&msg, &discard, &discard, &bad, &id, &ts, &name) != nil || bad {
 			err = adapter.ErrSourceFormat
 			continue
+		}
+		var createdMS int64
+		if ts != nil {
+			var ok bool
+			if createdMS, ok = ts.(int64); !ok && !v2 {
+				err = adapter.ErrSourceFormat
+				continue
+			}
 		}
 		n := strings.TrimSpace(name.String)
 		if id.String == "" || n == "" {
@@ -564,8 +572,8 @@ func collectActivity(ctx context.Context, tx *sql.Tx, src adapter.Source, events
 		seq++
 		if u := usage[current]; u != nil {
 			call.UsageDedupKey, call.SessionID, call.Project, call.Model, call.EventTime = u.DedupKey, u.SessionID, u.Project, u.Model, u.EventTime
-		} else if ts.Int64 > 0 {
-			call.EventTime = time.UnixMilli(ts.Int64).UTC()
+		} else if createdMS > 0 {
+			call.EventTime = time.UnixMilli(createdMS).UTC()
 		} else {
 			continue
 		}

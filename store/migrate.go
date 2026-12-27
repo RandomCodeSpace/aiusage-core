@@ -264,8 +264,11 @@ func databaseVersion(ctx context.Context, db *sql.DB) (int, error) {
 	if err == nil {
 		return v, nil
 	}
-	if hasMeta, terr := tableExists(ctx, db, "schema_meta"); terr == nil && !hasMeta {
-		return 0, nil
+	if hasMeta, terr := tableExists(ctx, db, "schema_meta"); terr == nil {
+		if !hasMeta {
+			return 0, nil
+		}
+		return readSchemaVersion(ctx, db)
 	}
 	return 0, err
 }

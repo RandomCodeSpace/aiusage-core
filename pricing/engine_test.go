@@ -2,6 +2,8 @@ package pricing
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -407,4 +409,41 @@ func pinNow(t *testing.T, at time.Time) {
 	prev := nowFn
 	nowFn = func() time.Time { return at }
 	t.Cleanup(func() { nowFn = prev })
+}
+
+func TestCorruptTSVCacheIgnored(t *testing.T) {
+	if !defaultEmbedded.rows.valid() || !defaultModelsDevEmbedded.rows.valid() {
+		t.Fatal("embedded TSV snapshots failed validation")
+	}
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"empty", ""},
+		{"garbage", `{"broken":`},
+		{"truncated", "\t2026-08-09\t" + "0000000000000000000000000000000000000000000000000000000000000000\nfoo\t\t1e-6"},
+		{"bad_digest", "\t2026-08-09\t0000000000000000000000000000000000000000000000000000000000000000\nfoo\t\t1e-6\n"},
+		{"unsorted", string(pack("2026-08-09", map[string]Rates{"a": {Input: 1e-6}, "b": {Input: 2e-6}}))},
+	}
+	// Swap line order in unsorted case while recalculating nothing (also bad digest & order).
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "unsorted" {
+				// Construct unsorted rows with a matching digest to prove order is also enforced.
+				body := "b\t\t2e-6\na\t\t1e-6\n"
+				tc.body = fmt.Sprintf("\t2026-08-09\t%x\n%s", sha256.Sum256([]byte(body)), body)
+			}
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, cacheFile), []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, modelsDevCacheFile), []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e := New(Options{DataDir: dir})
+			if e.refreshed != nil || e.modelsDevRefreshed != nil {
+				t.Fatalf("corrupt cache loaded: refreshed=%v modelsDev=%v", e.refreshed != nil, e.modelsDevRefreshed != nil)
+			}
+		})
+	}
 }

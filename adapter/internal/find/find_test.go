@@ -18,18 +18,32 @@ func TestWalkSymlinkRootAndCancellation(t *testing.T) {
 	if err := os.WriteFile(file, []byte("{}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	linkedFile := filepath.Join(real, "sub", "b.jsonl")
+	if err := os.Symlink(file, linkedFile); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
 	link := filepath.Join(dir, "link")
 	if err := os.Symlink(real, link); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
+	// Symlinked roots are ignored, matching filepath.WalkDir.
 	var found []string
 	if err := Walk(context.Background(), link, func(name string) bool { return name == "a.jsonl" }, func(path string, _ fs.DirEntry) {
 		found = append(found, path)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(found) != 1 || found[0] != filepath.Join(link, "sub", "a.jsonl") {
-		t.Fatalf("found %v, want [%s]", found, filepath.Join(link, "sub", "a.jsonl"))
+	if len(found) != 0 {
+		t.Fatalf("symlinked root found %v, want none", found)
+	}
+	// Symlinked regular files inside a real root are visited.
+	if err := Walk(context.Background(), real, func(name string) bool { return name == "a.jsonl" || name == "b.jsonl" }, func(path string, _ fs.DirEntry) {
+		found = append(found, path)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 2 || found[0] != file || found[1] != linkedFile {
+		t.Fatalf("real root found %v, want [%s %s]", found, file, linkedFile)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -39,13 +39,14 @@ func (s *Sources) Add(path, label string, meta map[string]string) {
 }
 
 // Walk visits every usable file below root, in lexical order. A directory that
-// cannot be read is skipped, and a missing root has no files. Only a cancelled
-// context is an error.
+// cannot be read is skipped, and a missing or symlinked root has no files,
+// matching filepath.WalkDir. Only a cancelled context is an error.
 func Walk(ctx context.Context, root string, match func(name string) bool, visit func(path string, d fs.DirEntry)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !adapter.IsDir(root) {
+	fi, err := os.Lstat(root)
+	if err != nil || !fi.IsDir() {
 		return nil
 	}
 	return fs.WalkDir(os.DirFS(root), ".", func(rel string, d fs.DirEntry, err error) error {

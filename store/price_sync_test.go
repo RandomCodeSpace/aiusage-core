@@ -342,3 +342,39 @@ func TestSyncUnpricedAcceptsConfirmedFree(t *testing.T) {
 		t.Fatalf("free rollup = unpriced %d, computed %d, tokens %d, %v", unpriced, computed, tokens, err)
 	}
 }
+
+func TestSyncUnpricedObserverRecreationDoesNotCacheStaleRevision(t *testing.T) {
+	ctx := context.Background()
+	st := openTemp(t)
+	if n, err := st.SyncUnpriced(ctx, "rev-1", syncTestPrice); err != nil || n != 0 {
+		t.Fatalf("initial sync = %d, %v", n, err)
+	}
+	// Reset observer so initial data_version starts at 1, then sample before an external insert.
+	st.mu.Lock()
+	st.closeCache()
+	st.mu.Unlock()
+	c0, v0, skip := st.priceSyncCached(ctx, "rev-1")
+	if skip || c0 == nil {
+		t.Fatalf("expected uncached probe, got c0=%v v0=%d skip=%v", c0, v0, skip)
+	}
+
+	// Simulate another handle inserting an unpriced row while our observer is recreated.
+	other, err := Open(st.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := other.InsertEvents(ctx, []model.UsageEvent{ev("late", model.ToolCodex, provRef, 100)}); err != nil {
+		t.Fatal(err)
+	}
+	st.mu.Lock()
+	st.closeCache()
+	st.mu.Unlock()
+
+	// recordPriceSync must reject publishing rev-1 onto a recreated observer even if data_version == v0.
+	st.recordPriceSync(ctx, c0, v0, "rev-1")
+	n, err := st.SyncUnpriced(ctx, "rev-1", syncTestPrice)
+	if err != nil || n != 1 {
+		t.Fatalf("SyncUnpriced after observer recreation = %d, %v; want 1, nil", n, err)
+	}
+}

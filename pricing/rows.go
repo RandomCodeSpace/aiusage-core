@@ -70,6 +70,41 @@ func (t rows) head() (date, digest string) {
 	return date, digest
 }
 
+// valid checks the header, SHA-256 digest, line termination, and sorted key
+// order of a disk-cached TSV table before trusting binary search over it.
+func (t rows) valid() bool {
+	if len(t) == 0 || t[0] != '\t' || t[len(t)-1] != '\n' {
+		return false
+	}
+	first, rest, ok := strings.Cut(string(t[1:]), "\n")
+	if !ok {
+		return false
+	}
+	date, digest, ok := strings.Cut(first, "\t")
+	if !ok || date == "" || len(digest) != 64 {
+		return false
+	}
+	for strings.HasPrefix(rest, "\t") {
+		_, rest, ok = strings.Cut(rest, "\n")
+		if !ok {
+			return false
+		}
+	}
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(rest))) != digest {
+		return false
+	}
+	prev := ""
+	for body := rest; body != ""; {
+		line, next, _ := strings.Cut(body, "\n")
+		key, _, hasTab := strings.Cut(line, "\t")
+		if !hasTab || key == "" || (prev != "" && key <= prev) {
+			return false
+		}
+		prev, body = key, next
+	}
+	return true
+}
+
 func (t rows) find(key string) (Rates, bool) {
 	for lo, hi := 0, len(t); lo < hi; {
 		start := lo + strings.LastIndexByte(string(t[lo:(lo+hi)/2]), '\n') + 1

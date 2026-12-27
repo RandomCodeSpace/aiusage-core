@@ -356,7 +356,7 @@ func (r *record) file(ctx context.Context, f transcript) (p parsedFile, ok bool)
 		read := kind == nil || usage || string(kind) == `"assistant"` ||
 			string(kind) == `"system"` && bytes.Contains(line, []byte(hookSummary))
 		valid := read && r.Parse(line)
-		if read {
+		if valid {
 			kind = r.Get("type")
 		}
 		switch string(kind) {

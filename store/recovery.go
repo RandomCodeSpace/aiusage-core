@@ -75,29 +75,61 @@ func RecordedSchemaVersion(ctx context.Context, path string) (int, error) {
 	return version, nil
 }
 
-func migrateWithBackup(ctx context.Context, db *sql.DB, path string, version int) error {
+func prepareMigration(ctx context.Context, path, abs string) (string, error) {
+	info, err := os.Stat(abs)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: inspect database before open %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", nil
+	}
+	version, err := RecordedSchemaVersion(ctx, abs)
+	if err != nil {
+		return "", err
+	}
+	if version > SchemaVersion {
+		return "", newerSchema(path, version)
+	}
+	if version < 1 || version == SchemaVersion {
+		return "", nil
+	}
+	return preMigrationBackup(ctx, path, version)
+}
+
+func preMigrationBackup(ctx context.Context, path string, version int) (string, error) {
 	verification, err := Verify(ctx, path)
 	if err != nil {
-		return fmt.Errorf("store: pre-migration verification of %s failed before any schema statement: %w", path, err)
+		return "", fmt.Errorf("store: pre-migration verification of %s failed before any schema statement: %w", path, err)
 	}
 	if verification.State != VerificationIncompatible || !verification.ApplicationSchemaOK {
-		return fmt.Errorf("store: pre-migration verification of %s failed before any schema statement: %s", path, verification.Reason)
+		return "", fmt.Errorf("store: pre-migration verification of %s failed before any schema statement: %s", path, verification.Reason)
 	}
 	destination, err := nextPreMigrationBackupPath(path, version, SchemaVersion, time.Now().UTC())
 	if err != nil {
-		return fmt.Errorf("store: choose pre-migration backup path before any schema statement: %w", err)
+		return "", fmt.Errorf("store: choose pre-migration backup path before any schema statement: %w", err)
 	}
 	backup, err := Backup(ctx, path, destination)
 	if err != nil {
-		return fmt.Errorf("store: pre-migration backup from v%d to v%d failed before any schema statement: %w", version, SchemaVersion, err)
+		return "", fmt.Errorf("store: pre-migration backup from v%d to v%d failed before any schema statement: %w", version, SchemaVersion, err)
 	}
 	if backup.SchemaVersion != version || backup.State != VerificationIncompatible {
-		return fmt.Errorf("store: pre-migration backup %s did not preserve schema v%d before any schema statement", backup.Path, version)
+		return "", fmt.Errorf("store: pre-migration backup %s did not preserve schema v%d before any schema statement", backup.Path, version)
+	}
+	return backup.Path, nil
+}
+
+func migrateWithBackup(ctx context.Context, db *sql.DB, path string, version int) error {
+	backup, err := preMigrationBackup(ctx, path, version)
+	if err != nil {
+		return err
 	}
 	if err := applyMigrations(ctx, db, version, SchemaVersion, migrations); err != nil {
-		return migrationFailure(ctx, db, path, backup.Path, err)
+		return migrationFailure(ctx, db, path, backup, err)
 	}
-	return verifyCompletedMigration(ctx, path, backup.Path)
+	return verifyCompletedMigration(ctx, path, backup)
 }
 
 func nextPreMigrationBackupPath(database string, from, to int, now time.Time) (string, error) {

@@ -97,7 +97,9 @@ func (Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adap
 		if cfg.Home != "" {
 			def = filepath.Join(cfg.Home, ".codex")
 		}
-		homes = find.Roots(cfg.Root(model.ToolCodex, def))
+		if root := cfg.Root(model.ToolCodex, def); root != "" {
+			homes = []string{root}
+		}
 	}
 	for _, home := range homes {
 		for _, root := range []string{find.Sub(home, "sessions"), filepath.Join(home, "archived_sessions")} {

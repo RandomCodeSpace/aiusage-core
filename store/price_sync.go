@@ -47,17 +47,10 @@ func (l *Ledger) SyncUnpriced(ctx context.Context, revision string,
 	if revision == "" || price == nil {
 		return 0, nil
 	}
-	l.mu.Lock()
-	var v0 int64
-	var cacheOK bool
-	if err := l.refresh(ctx); err == nil {
-		if l.cache.syncedRevision == revision {
-			l.mu.Unlock()
-			return 0, nil
-		}
-		v0, cacheOK = l.cache.last, true
+	c0, v0, skip := l.priceSyncCached(ctx, revision)
+	if skip {
+		return 0, nil
 	}
-	l.mu.Unlock()
 	unchanged := false
 	n, err := transact(ctx, l.db, func(tx *batchTx) (int, error) {
 		var oldRevision, cursorValue, mark string
@@ -139,14 +132,33 @@ func (l *Ledger) SyncUnpriced(ctx context.Context, revision string,
 		}
 		return len(priced), nil
 	})
-	if err == nil && unchanged && cacheOK {
-		l.mu.Lock()
-		if l.refresh(ctx) == nil && l.cache.last == v0 {
-			l.cache.syncedRevision = revision
-		}
-		l.mu.Unlock()
+	if err == nil && unchanged {
+		l.recordPriceSync(ctx, c0, v0, revision)
 	}
 	return n, err
+}
+
+func (l *Ledger) priceSyncCached(ctx context.Context, revision string) (*readerCache, int64, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.refresh(ctx); err != nil {
+		return nil, 0, false
+	}
+	if l.cache.syncedRevision == revision {
+		return nil, 0, true
+	}
+	return l.cache, l.cache.last, false
+}
+
+func (l *Ledger) recordPriceSync(ctx context.Context, c0 *readerCache, v0 int64, revision string) {
+	if c0 == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.refresh(ctx) == nil && l.cache == c0 && l.cache.last == v0 {
+		l.cache.syncedRevision = revision
+	}
 }
 
 const priceSyncRollupKeySQL = `bucket_start_unix=? AND tool=? AND model=? AND project=?

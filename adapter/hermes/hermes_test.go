@@ -392,3 +392,25 @@ func TestIncrementalGates(t *testing.T) {
 		t.Fatalf("re-skip: err=%v snaps=%d", err, len(obs4.Snapshots))
 	}
 }
+
+func TestCorruptV1CheckpointRecovers(t *testing.T) {
+	home := t.TempDir()
+	dbPath := makeStateDB(t, home, func(db *sql.DB) {
+		insertSession(t, db, "s1", "claude-sonnet-4-6", "anthropic", "2026-05-01T10:00:00Z", 100, 20, 0, 0, 0)
+	})
+
+	a := New().(adapter.Incremental)
+	src := adapter.Source{Tool: model.ToolHermes, Class: model.Aggregate, Path: dbPath}
+	corrupt := &model.SourceCheckpoint{
+		Tool:       model.ToolHermes,
+		SourcePath: dbPath,
+		State:      `{"v1":999999,"files":{"state.db":[1,2,3,4]}}`,
+	}
+	obs, err := a.CollectIncremental(context.Background(), src, corrupt)
+	if err != nil {
+		t.Fatalf("corrupt v1 checkpoint returned error: %v", err)
+	}
+	if len(obs.Snapshots) != 1 || obs.Checkpoint == nil {
+		t.Fatalf("corrupt v1 checkpoint did not recover: snaps=%d ckpt=%v", len(obs.Snapshots), obs.Checkpoint != nil)
+	}
+}

@@ -70,13 +70,30 @@ func openReader(path string, readOnly bool) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctx := context.Background()
+	var backup string
+	if !readOnly {
+		backup, err = prepareMigration(ctx, path, abs)
+		if err != nil {
+			return nil, fmt.Errorf("store: open %s: %w", path, err)
+		}
+	}
 	db, err := sql.Open("sqlite", sqliteFileURI(abs, readOnly))
 	if err != nil {
 		return nil, err
 	}
-	if err := checkSchema(context.Background(), db, path, readOnly, true); err != nil {
+	if err := checkSchema(ctx, db, path, readOnly, backup == ""); err != nil {
+		if backup != "" {
+			err = migrationFailure(ctx, db, path, backup, err)
+		}
 		db.Close()
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	if backup != "" {
+		if err := verifyCompletedMigration(ctx, path, backup); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("store: open %s: %w", path, err)
+		}
 	}
 	return &Reader{db: db, path: path, absolute: abs}, nil
 }

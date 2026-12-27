@@ -155,21 +155,25 @@ func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp 
 	var prev ckptState
 	if cp != nil && cp.State != "" {
 		raw := []byte(cp.State)
+		corrupt := false
 		if head, ok := strings.CutPrefix(cp.State, `{"v1":`); ok {
-			sum, body, _ := strings.Cut(head, ",")
-			if strconv.FormatUint(uint64(crc32.ChecksumIEEE(raw[len(raw)-len(body):])), 10) != sum {
-				return obs, fmt.Errorf("hermes: corrupt checkpoint for %s", src.Path)
-			}
-			header, _ := json.Marshal(gate)
-			if strings.HasPrefix(body, strings.TrimSuffix(string(header[1:]), "}")) {
-				last.Store(&verified{cp.State, gate.Files})
-				return obs, nil
+			sum, body, ok := strings.Cut(head, ",")
+			if !ok || strconv.FormatUint(uint64(crc32.ChecksumIEEE(raw[len(raw)-len(body):])), 10) != sum {
+				corrupt = true
+			} else {
+				header, _ := json.Marshal(gate)
+				if strings.HasPrefix(body, strings.TrimSuffix(string(header[1:]), "}")) {
+					last.Store(&verified{cp.State, gate.Files})
+					return obs, nil
+				}
 			}
 		}
-		if json.Unmarshal(raw, &prev) != nil {
-			prev = ckptState{}
-		} else if maps.Equal(prev.Files, gate.Files) {
-			return obs, nil
+		if !corrupt {
+			if json.Unmarshal(raw, &prev) != nil {
+				prev = ckptState{}
+			} else if maps.Equal(prev.Files, gate.Files) {
+				return obs, nil
+			}
 		}
 	}
 
