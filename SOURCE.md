@@ -13,8 +13,8 @@ were preserved. Go types now belong to the new module path, so consumers must
 use core types consistently rather than mixing both modules' model packages.
 
 Application commands, TUI, dashboard, configuration loader, daemon supervision,
-and binary release workflows were not copied. The build-excluded
-`pricing/gensnapshot.go` maintenance tool stays with the snapshots it generates.
+and binary release workflows were not copied. The snapshot maintenance tool
+lives in `pricing/snapshot_test.go` beside the embedded TSV snapshots it generates.
 New files provide embedding documentation, a package example, and library CI.
 
 The Go minimum follows [COMPATIBILITY.md](COMPATIBILITY.md#go-and-platforms).

@@ -425,3 +425,57 @@ func TestCollectIgnoresDanglingSymlinkAndKeepsTheGate(t *testing.T) {
 		t.Errorf("unchanged root re-parsed %d events; the gate did not hold", len(again.Events))
 	}
 }
+
+func TestSymlinkedProjectsDoesNotDoubleCount(t *testing.T) {
+	t.Setenv(ConfigDirEnv, "")
+	home := t.TempDir()
+	realRoot := filepath.Join(home, ".config", "claude")
+	writeFixture(t, realRoot, "proj", "s1", []string{
+		`{"type":"assistant","timestamp":"2026-05-01T10:00:00Z","sessionId":"s1","cwd":"/work","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":10}}}`,
+	})
+	dotClaude := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(dotClaude, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(realRoot, "projects"), filepath.Join(dotClaude, "projects")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	a := New()
+	srcs, err := a.Discover(context.Background(), adapter.DiscoverConfig{Home: home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var total int64
+	for _, s := range srcs {
+		obs, err := a.Collect(context.Background(), s)
+		if err != nil {
+			t.Fatalf("collect %s: %v", s.Path, err)
+		}
+		for _, e := range obs.Events {
+			total += e.TotalTokens
+		}
+	}
+	if total != 110 {
+		t.Fatalf("symlinked ~/.claude/projects counted %d tokens, want 110", total)
+	}
+}
+
+func TestTruncatedAssistantLineSilent(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root, "proj", "s1", []string{
+		`{"type":"assistant","uuid":"u1","requestId":"r1","sessionId":"s1","cwd":"/work","timestamp":"2026-05-01T10:00:00Z","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":20}}}`,
+		`{"type":"assistant","uuid":"u2","message":{"id":"m2","usage":{"input_tok`,
+	})
+	a := New()
+	srcs, err := a.Discover(context.Background(), adapter.DiscoverConfig{Overrides: map[string]string{model.ToolClaudeCode: root}})
+	if err != nil || len(srcs) != 1 {
+		t.Fatalf("discover: srcs=%d err=%v", len(srcs), err)
+	}
+	obs, err := a.Collect(context.Background(), srcs[0])
+	if err != nil {
+		t.Fatalf("truncated assistant line returned error: %v", err)
+	}
+	if len(obs.Events) != 1 || obs.Events[0].TotalTokens != 120 {
+		t.Fatalf("events = %+v, want 1 event with 120 tokens", obs.Events)
+	}
+}

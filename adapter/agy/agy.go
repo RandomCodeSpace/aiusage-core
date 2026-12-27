@@ -1,147 +1,54 @@
-// Package agy implements an adapter for the Antigravity CLI.
+// Package agy reads the Antigravity CLI. Its conversation transcripts give one usage
+// event per model call from version 1.6.4 on. Print-mode streams that a user captured
+// give one cumulative snapshot per conversation, less the calls that its transcript
+// reports. Gemini-shaped telemetry files parse too.
 //
-// It reads two surfaces. The conversation transcripts that the CLI writes itself
-// give one usage event per model call, from version 1.6.4 on; see transcript.go.
-// Print-mode streams that a user captured give one cumulative snapshot per
-// conversation, less the calls that its transcript reports. The CLI writes the
-// transcript record of a call before it prints the stream result, so the
-// transcript is there first in normal use.
-//
-// ONE CONVERSATION CAN STILL COUNT TWICE when the two surfaces never meet. The
-// ledger keys them differently, and an adapter cannot see what another source
-// stored:
-//
-//   - a pass stores a stream while no transcript exists in any root, and the
-//     transcript appears later, for example from a backup;
-//   - a pass stores a transcript, then the transcript or records in it are
-//     removed, and the stream is new or changes after that;
-//   - a release without transcript support stored a stream of CLI 1.6.4 or later.
-//     Its transcript then counts one time more after the upgrade.
-//
-// A capture outside of the data roots avoids all three.
-//
-// Antigravity 1.1.22 reports authoritative cumulative conversation usage in
-// print-mode stream JSON result records. The terminal step_update for the same
-// turn repeats incremental usage, so it is deliberately ignored. Captured
-// result streams may be placed in an Antigravity data root (or an explicit
-// adapter override) for collection. The earlier Gemini-shaped JSON parser is
-// retained for source compatibility with existing captures.
-//
-// CRITICAL: strictly read-only. Files are opened O_RDONLY and never written,
-// locked, or modified.
+// ONE CONVERSATION CAN STILL COUNT TWICE, because the ledger keys the two surfaces
+// differently: when a stream is stored before its transcript appears in any root, when a
+// stored transcript loses records before the stream changes, or when a release without
+// transcript support stored a stream of CLI 1.6.4 or later.
 package agy
 
 import (
 	"bufio"
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
-	"math"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/find"
 	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/geminishape"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/jscan"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/tail"
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
-// metaProject labels every Antigravity turn (no cwd is recorded here).
-const metaProject = "agy"
+const (
+	project   = "agy"           // no surface records a cwd
+	metaRoots = "roots"         // every root, one per line: a capture in one can repeat a transcript in another
+	readState = `{"version":1}` // a checkpoint without it is of a release that read no transcripts
+	// maxStreamRecordBytes bounds one record. A longer one aborts a stream, but costs a
+	// transcript only that record.
+	maxStreamRecordBytes = 8 << 20
 
-// shape is the shared Gemini-telemetry parser stamped for this adapter.
-var shape = geminishape.Shape{Tool: model.ToolAgy, Provider: model.ProviderGoogle, Project: metaProject}
+	logsDir        = string(filepath.Separator) + ".system_generated" + string(filepath.Separator) + "logs" + string(filepath.Separator)
+	transcriptFile = logsDir + "transcript_full.jsonl"
+	chunksDir      = "chunks" // in logsDir: the transcript again, cut at a byte count
+)
 
-const maxStreamRecordBytes = 8 << 20
+var shape = geminishape.Shape{Tool: model.ToolAgy, Provider: model.ProviderGoogle, Project: project}
 
-type streamUsage struct {
-	InputTokens     int64 `json:"input_tokens"`
-	OutputTokens    int64 `json:"output_tokens"`
-	ThinkingTokens  int64 `json:"thinking_tokens"`
-	CacheReadTokens int64 `json:"cache_read_tokens"`
-	TotalTokens     int64 `json:"total_tokens"`
-}
-
-type streamUsageRecord struct {
-	InputTokens     *int64 `json:"input_tokens"`
-	OutputTokens    *int64 `json:"output_tokens"`
-	ThinkingTokens  *int64 `json:"thinking_tokens"`
-	CacheReadTokens *int64 `json:"cache_read_tokens"`
-	TotalTokens     *int64 `json:"total_tokens"`
-}
-
-type streamRecord struct {
-	Event          string `json:"event"`
-	ConversationID string `json:"conversation_id"`
-	StepUpdate     *struct {
-		ConversationID string `json:"conversation_id"`
-		StepIndex      int64  `json:"step_index"`
-	} `json:"step_update"`
-	Init *struct {
-		Model string `json:"model"`
-	} `json:"init"`
-	Result *struct {
-		ConversationID string             `json:"conversation_id"`
-		Status         string             `json:"status"`
-		NumTurns       int64              `json:"num_turns"`
-		Usage          *streamUsageRecord `json:"usage"`
-	} `json:"result"`
-}
-
-type streamReadResult struct {
-	Snapshots []model.AggregateSnapshot
-	// LastStep is the last step before the newest result of each conversation.
-	LastStep  map[string]int64
-	Skipped   int
-	ScanErr   error
-	FormatErr error
-}
-
-// stateVersion marks a checkpoint of an adapter that reads transcripts and keeps
-// cache reads apart. A checkpoint without it hides usage that the older adapter
-// did not find, so the file is read once more.
-const stateVersion = 1
-
-// sourceState is SourceCheckpoint.State.
-type sourceState struct {
-	Version int `json:"version"`
-}
-
-func checkpoint(src adapter.Source, size, mtimeNS int64) *model.SourceCheckpoint {
-	raw, _ := json.Marshal(sourceState{Version: stateVersion})
-	return &model.SourceCheckpoint{
-		Tool: model.ToolAgy, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS, State: string(raw),
-	}
-}
-
-// metaRoots carries every discovered root, one per line. A capture in one root
-// can repeat a transcript in another.
-const metaRoots = "roots"
-
-func sourceRoots(src adapter.Source) []string {
-	if v := src.Meta[metaRoots]; v != "" {
-		return strings.Split(v, "\n")
-	}
-	if v := src.Meta["root"]; v != "" {
-		return []string{v}
-	}
-	return nil
-}
-
-// candidateDirs are the Antigravity data roots, relative to the user's home,
-// probed for usage-bearing files.
-var candidateDirs = [][]string{
-	{".gemini", "antigravity-cli"},
-	{".antigravitycli"},
-	{".cache", "antigravity"},
-}
-
-// Adapter reads Antigravity CLI telemetry files. Read-only.
+// Adapter reads Antigravity CLI files. Read-only.
 type Adapter struct{}
 
 // New returns an Antigravity adapter.
@@ -153,360 +60,338 @@ func (Adapter) ID() string { return model.ToolAgy }
 // DisplayName returns the human-friendly name.
 func (Adapter) DisplayName() string { return "Antigravity" }
 
-// Capabilities declares what this project can say about Antigravity.
-//
-// Cost is COMPUTED: nothing here calls SetCost. There is NO activity at all —
-// this adapter references model.ActivityEvent nowhere, so its surface exposes
-// usage and nothing else.
+// Capabilities declares computed cost and no activity.
 func (Adapter) Capabilities() model.ToolCapability {
-	return model.ToolCapability{
-		Tool:      model.ToolAgy,
-		Cost:      model.CostComputed,
-		Activity:  model.ActivityNone,
-		Reasoning: model.ReasoningReportFor(model.ToolAgy),
-		Tier:      model.TierLive,
-	}
+	return model.ToolCapability{Tool: model.ToolAgy, Cost: model.CostComputed, Activity: model.ActivityNone,
+		Reasoning: model.ReasoningReportFor(model.ToolAgy), Tier: model.TierLive}
 }
 
-// roots returns the Antigravity data directories to scan: an explicit override
-// when present, otherwise the canonical home-relative candidates.
-func (a Adapter) roots(cfg adapter.DiscoverConfig) []string {
-	if cfg.Overrides != nil {
-		if v := strings.TrimSpace(cfg.Overrides[model.ToolAgy]); v != "" {
-			return []string{v}
+// roots returns the existing data directories. Snapshot keys can hold file paths, so a moved
+// link must not add a cumulative total again.
+func (Adapter) roots(cfg adapter.DiscoverConfig) (out []string) {
+	dirs := []string{strings.TrimSpace(cfg.Overrides[model.ToolAgy])}
+	if dirs[0] == "" && cfg.Home != "" {
+		dirs = []string{filepath.Join(cfg.Home, ".gemini", "antigravity-cli"), filepath.Join(cfg.Home, ".antigravitycli"), filepath.Join(cfg.Home, ".cache", "antigravity")}
+	}
+	for _, dir := range dirs {
+		if dir, err := filepath.EvalSymlinks(dir); err == nil && dir != "" && adapter.IsDir(dir) {
+			out = append(out, dir)
 		}
-	}
-	if cfg.Home == "" {
-		return nil
-	}
-	out := make([]string, 0, len(candidateDirs))
-	for _, parts := range candidateDirs {
-		out = append(out, filepath.Join(append([]string{cfg.Home}, parts...)...))
 	}
 	return out
 }
 
-// Discover scans each Antigravity root for *.json / *.jsonl files. Files are
-// not pre-parsed for token usage here. Content-only artifacts remain valid
-// empty sources, while captured print-mode streams provide cumulative usage.
+// Discover lists the *.json and *.jsonl files under each root.
 func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
-	seen := make(map[string]struct{})
-	var srcs []adapter.Source
-	var roots []string
-	for _, root := range a.roots(cfg) {
-		if root == "" || !adapter.IsDir(root) {
-			continue
-		}
-		// Aggregate keys embed absolute file paths, so resolve symlinks: a
-		// re-pointed root would otherwise mint new identities and re-add full
-		// cumulative totals. A genuinely moved root still re-adds once —
-		// irreducible without state migration.
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
-			root = resolved
-		}
-		roots = append(roots, root)
-	}
+	srcs := find.Sources{Tool: model.ToolAgy}
+	roots := a.roots(cfg)
 	for _, root := range roots {
 		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if ctx.Err() != nil {
+			switch {
+			case ctx.Err() != nil:
 				return ctx.Err()
-			}
-			if err != nil {
-				return nil // skip unreadable entries, keep walking
-			}
-			if d.IsDir() {
-				if isTranscriptChunks(path) {
-					return filepath.SkipDir
-				}
+			case err != nil:
+				return nil // not readable: go on with the rest
+			case d.IsDir() && strings.HasSuffix(path, logsDir+chunksDir):
+				return fs.SkipDir
+			case d.IsDir() || !geminishape.HasUsageExt(path) || !adapter.WalkEntryIsFile(d, path):
 				return nil
 			}
-			if !geminishape.HasUsageExt(path) {
-				return nil
+			if srcs.Class = model.Aggregate; transcriptConversation(path) != "" {
+				srcs.Class = model.EventLevel
 			}
-			if !adapter.WalkEntryIsFile(d, path) {
-				return nil
-			}
-			if _, dup := seen[path]; dup {
-				return nil
-			}
-			seen[path] = struct{}{}
-			class := model.Aggregate
-			if transcriptConversation(path) != "" {
-				class = model.EventLevel
-			}
-			srcs = append(srcs, adapter.Source{
-				Tool:  model.ToolAgy,
-				Class: class,
-				Path:  path,
-				Label: "Antigravity turns: " + path,
-				Meta:  map[string]string{"root": root, metaRoots: strings.Join(roots, "\n")},
-			})
+			srcs.Add(path, "Antigravity turns: "+path, map[string]string{"root": root, metaRoots: strings.Join(roots, "\n")})
 			return nil
 		})
 	}
-	return srcs, nil
+	return srcs.List, nil
 }
 
-// Collect reads a single file and emits one AggregateSnapshot per (file, id),
-// taking the max (final) cumulative snapshot per id. Malformed records are
-// skipped; a non-fatal error is returned describing how many were skipped.
+// Collect reads one file in full.
 func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Observation, error) {
 	return a.CollectIncremental(ctx, src, nil)
 }
 
-// CollectIncremental gates the file on size+mtime: unchanged files are not
-// opened at all. Any change re-parses the whole file (cumulative records need
-// the max-per-id grouping over every record). A nil cp is a full read.
-func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
-	fi, err := os.Stat(src.Path)
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("agy: stat %s: %w", src.Path, err)
+// CollectIncremental does not open an unchanged file. Any change reads all of it.
+func (Adapter) CollectIncremental(_ context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
+	if cp != nil && cp.State == readState && tail.UnchangedPath(cp, src.Path) {
+		return adapter.Observation{}, nil
 	}
-	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
-	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS {
-		var state sourceState
-		if json.Unmarshal([]byte(cp.State), &state) == nil && state.Version == stateVersion {
-			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
+	return tail.Open("agy", src.Path, func(f io.ReadSeeker, fi os.FileInfo) (adapter.Observation, error) {
+		next := tail.Checkpoint(model.ToolAgy, src.Path, fi, 0, readState)
+		if id := transcriptConversation(src.Path); id != "" {
+			return collectTranscript(f, id, next)
 		}
-	}
+		lines := tail.New(f, 0, maxStreamRecordBytes)
+		defer lines.Close()
+		for lines.Next(context.Background()) && len(lines.Raw) == 0 && !lines.Long {
+		}
+		var first jscan.Object
+		if first.Parse(lines.Raw) && slices.Contains([]string{"init", "step_update", "result"}, first.Str("event")) {
+			return collectStream(lines, src, next)
+		}
+		_, seekErr := f.Seek(0, io.SeekStart)
+		res, err := shape.Read(f, src.Path, time.Now().UTC())
+		if err = errors.Join(seekErr, err); err != nil {
+			return adapter.Observation{}, fmt.Errorf("agy: read %s: %w", src.Path, err)
+		}
+		if res.ScanErr != nil {
+			next = nil // the rest must be read again
+		}
+		return adapter.Observation{Snapshots: res.Snapshots, Checkpoint: next}, problems(src.Path, res.Skipped, res.ScanErr)
+	})
+}
 
-	if conversation := transcriptConversation(src.Path); conversation != "" {
-		return collectTranscript(src, conversation, size, mtimeNS)
+// problems joins what one read of a file could not use.
+func problems(path string, skipped int, scanErr error, errs ...error) error {
+	if scanErr != nil {
+		errs = append(errs, fmt.Errorf("agy: partial read of %s: %w", path, scanErr))
 	}
+	if skipped > 0 {
+		errs = append(errs, fmt.Errorf("agy: %d unparseable record(s) skipped in %s", skipped, path))
+	}
+	return errors.Join(errs...)
+}
 
-	now := time.Now().UTC()
-	stream, err := isStreamFile(src.Path)
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("agy: inspect %s: %w", src.Path, err)
-	}
-	if stream {
-		return collectStreamFile(src, size, mtimeNS, now)
-	}
+// streamUsage is the cumulative usage of a conversation. input_tokens and total_tokens
+// leave the cache reads out: the 1.6.4 capture reports input 2,777 beside cache_read 11,903.
+type streamUsage struct {
+	InputTokens     int64 `json:"input_tokens"`
+	OutputTokens    int64 `json:"output_tokens"`
+	ThinkingTokens  int64 `json:"thinking_tokens"`
+	CacheReadTokens int64 `json:"cache_read_tokens"`
+	TotalTokens     int64 `json:"total_tokens"`
+}
 
-	res, err := shape.ReadFile(src.Path, now)
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("agy: read %s: %w", src.Path, err)
-	}
+// conversation is the newest result of a conversation. Its JSON is the audit payload.
+type conversation struct {
+	Model      string      `json:"model"`
+	NumTurns   int64       `json:"num_turns"`
+	Usage      streamUsage `json:"usage"`
+	init       string      // the model of the newest init record
+	step, last int64       // the newest step plus one, or 0; and the same at the result
+}
 
-	obs := adapter.Observation{Snapshots: res.Snapshots}
-	if res.ScanErr == nil {
-		// The read completed (skipped lines are permanently unparseable, not
-		// partial), so the checkpoint may advance. A scan abort withholds it:
-		// the unread remainder must be re-read next cycle.
-		obs.Checkpoint = checkpoint(src, size, mtimeNS)
+// stream folds the records of a capture. Only the newest result of a conversation counts.
+type stream struct {
+	found          map[string]conversation
+	rec, part, use jscan.Object
+}
+
+// add folds one record. ok is false for damage, and drift names what is not compatible.
+func (s *stream) add(raw []byte) (drift string, ok bool) {
+	if !s.rec.Parse(raw) {
+		return "", false
 	}
+	s.use.Bad = ""
+	switch event := s.rec.Str("event"); event {
+	case "init":
+		s.rec.Obj(event, &s.part)
+		id, name := s.rec.Str("conversation_id"), s.part.Str("model")
+		if c := s.found[id]; id == "" || name == "" {
+			drift = "init record missing conversation_id or init.model"
+		} else {
+			c.init = name
+			s.found[id] = c
+		}
+	case "step_update":
+		s.rec.Obj(event, &s.part)
+		id, step := s.part.Str("conversation_id"), s.part.Int("step_index")
+		if c := s.found[id]; s.part.Bad == "" {
+			c.step = max(c.step, step+1, 1)
+			s.found[id] = c
+		}
+	case "result":
+		s.rec.Obj(event, &s.part)
+		drift = s.result()
+	case "":
+		return "record missing event discriminator", s.rec.Bad == ""
+	default:
+		return "", true // a new kind carries no usage
+	}
+	return drift, s.rec.Bad+s.part.Bad+s.use.Bad == ""
+}
+
+func (s *stream) result() (drift string) {
+	id, status, turns, use := s.part.Str("conversation_id"), s.part.Str("status"), s.part.Int("num_turns"), &s.use
+	reported := s.part.Obj("usage", use)
+	u := streamUsage{use.Int("input_tokens"), use.Int("output_tokens"), use.Int("thinking_tokens"), use.Int("cache_read_tokens"), use.Int("total_tokens")}
+	bad := min(u.InputTokens, u.OutputTokens, u.ThinkingTokens, u.CacheReadTokens) < 0 || u.TotalTokens != u.InputTokens+u.OutputTokens || u.ThinkingTokens > u.OutputTokens
+	for _, key := range []string{"input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens"} {
+		bad = bad || use.Get(key) == nil || use.Get(key).Null()
+	}
+	c := s.found[id]
 	switch {
-	case res.ScanErr != nil && res.Skipped > 0:
-		// Both happened in this read: report them together rather than dropping
-		// the skip count, which the partial-read error alone would hide.
-		return obs, fmt.Errorf("agy: partial read of %s (%d unparseable record(s) skipped): %w", src.Path, res.Skipped, res.ScanErr)
-	case res.ScanErr != nil:
-		return obs, fmt.Errorf("agy: partial read of %s: %w", src.Path, res.ScanErr)
-	case res.Skipped > 0:
-		return obs, fmt.Errorf("agy: skipped %d unparseable record(s) in %s", res.Skipped, src.Path)
+	case s.part.Bad+use.Bad != "":
+		return ""
+	case id == "" || status == "" || turns <= 0 || !reported && strings.EqualFold(status, "SUCCESS"):
+		return "result record missing conversation_id, status, num_turns, or usage"
+	case !reported:
+		return ""
+	case c.init == "":
+		return "result record has no matching init.model"
+	case bad:
+		return "result record has missing, negative or contradictory usage counters"
 	}
-	return obs, nil
+	c.Model, c.NumTurns, c.Usage, c.last = c.init, turns, u, c.step
+	s.found[id] = c
+	return ""
 }
 
-// isStreamFile recognizes the first nonempty print-mode stream record. A
-// scanner failure falls back to the legacy parser, which owns partial-read
-// reporting for legacy files and preserves its existing behavior.
-func isStreamFile(path string) (bool, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return false, err
+// collectStream reads a capture from its first record, which lines holds already.
+func collectStream(lines *tail.Lines, src adapter.Source, next *model.SourceCheckpoint) (obs adapter.Observation, err error) {
+	s := stream{found: make(map[string]conversation)}
+	errs, skipped := []error(nil), 0
+	for more := true; more && !lines.Long; more = lines.Next(context.Background()) {
+		if drift, ok := s.add(lines.Raw); !ok && len(lines.Raw) > 0 {
+			skipped++
+		} else if drift != "" {
+			errs = append(errs, fmt.Errorf("agy: incompatible stream %s: %s: %w", src.Path, drift, adapter.ErrSourceFormat))
+		}
 	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64<<10), maxStreamRecordBytes)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
+	roots, now := strings.Split(cmp.Or(src.Meta[metaRoots], src.Meta["root"]), "\n"), time.Now().UTC()
+	for _, id := range slices.Sorted(maps.Keys(s.found)) {
+		c := s.found[id]
+		if c.Usage == (streamUsage{}) {
 			continue
 		}
-		var header struct {
-			Event string `json:"event"`
-		}
-		if json.Unmarshal(line, &header) != nil {
-			return false, nil
-		}
-		switch header.Event {
-		case "init", "step_update", "result":
-			return true, nil
-		default:
-			return false, nil
-		}
-	}
-	return false, nil
-}
-
-func collectStreamFile(src adapter.Source, size, mtimeNS int64, now time.Time) (adapter.Observation, error) {
-	res, err := readStreamFile(src.Path, now)
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("agy: read %s: %w", src.Path, err)
-	}
-
-	var obs adapter.Observation
-	var readErrs []error
-	for _, s := range res.Snapshots {
-		rest, ok, err := subtractTranscripts(s, sourceRoots(src), res.LastStep[s.SessionID])
+		raw, _ := json.Marshal(c)
+		rest, ok, err := subtractTranscripts(model.AggregateSnapshot{
+			Tool: model.ToolAgy, Key: id, Model: c.Model, Provider: model.ProviderGoogle,
+			SessionID: id, Project: project, ObservedTime: now, SourcePath: src.Path, Raw: string(raw),
+			InputTokens: c.Usage.InputTokens, OutputTokens: c.Usage.OutputTokens, CacheReadTokens: c.Usage.CacheReadTokens,
+			ReasoningTokens: c.Usage.ThinkingTokens, TotalTokens: c.Usage.TotalTokens + c.Usage.CacheReadTokens}, roots, c.last)
 		if err != nil {
-			// Unknown coverage: hold this conversation back rather than count twice.
-			readErrs = append(readErrs, fmt.Errorf("agy: read transcript of %s: %w", s.SessionID, err))
-			continue
-		}
-		if ok {
+			// Unknown coverage: hold the conversation back rather than count twice.
+			errs = append(errs, fmt.Errorf("agy: read transcript of %s: %w", id, err))
+		} else if ok {
 			obs.Snapshots = append(obs.Snapshots, rest)
 		}
 	}
-	if res.ScanErr == nil && res.FormatErr == nil && len(readErrs) == 0 {
-		obs.Checkpoint = checkpoint(src, size, mtimeNS)
+	scanErr := lines.Err()
+	if lines.Long {
+		scanErr = bufio.ErrTooLong
 	}
-
-	if res.FormatErr != nil {
-		readErrs = append(readErrs, fmt.Errorf("agy: incompatible stream %s: %w", src.Path, res.FormatErr))
+	if scanErr == nil && errs == nil {
+		obs.Checkpoint = next
 	}
-	if res.ScanErr != nil {
-		readErrs = append(readErrs, fmt.Errorf("agy: partial read of %s: %w", src.Path, res.ScanErr))
-	}
-	if res.Skipped > 0 {
-		readErrs = append(readErrs, fmt.Errorf("agy: skipped %d unparseable record(s) in %s", res.Skipped, src.Path))
-	}
-	return obs, errors.Join(readErrs...)
+	return obs, problems(src.Path, skipped, scanErr, errs...)
 }
 
-func readStreamFile(path string, now time.Time) (streamReadResult, error) {
-	f, err := os.Open(path)
+func transcriptPath(root, id string) string { return filepath.Join(root, "brain", id, transcriptFile) }
+
+// transcriptConversation returns the conversation id in a transcript path, or "".
+func transcriptConversation(path string) string {
+	dir, ok := strings.CutSuffix(path, transcriptFile)
+	if parent, id := filepath.Split(dir); ok && filepath.Base(parent) == "brain" {
+		return id
+	}
+	return ""
+}
+
+// transcriptRecord is one model call, and its JSON is the audit payload. The prompts,
+// replies and thinking text have no field here. output_tokens includes the thinking.
+type transcriptRecord struct {
+	Type            string `json:"type"`
+	StepIndex       int64  `json:"step_index"`
+	CreatedAt       string `json:"created_at"`
+	Model           string `json:"model"`
+	ResponseID      string `json:"response_id"`
+	InputTokens     int64  `json:"input_tokens"`
+	CacheReadTokens int64  `json:"cache_read_tokens"`
+	OutputTokens    int64  `json:"output_tokens"`
+}
+
+func (r transcriptRecord) total() int64 { return r.InputTokens + r.CacheReadTokens + r.OutputTokens }
+
+// transcript is the countable content of one file. ONLY RECORDS WITH A response_id COUNT:
+// a fork copies the records of its parent, and only this id stays the same in every copy.
+type transcript struct {
+	calls   []transcriptRecord
+	skipped int  // damaged or oversized records
+	partial bool // a call can be missing from calls: it is damaged or has no id
+}
+
+func readTranscript(r io.Reader) (t transcript, err error) {
+	lines := tail.New(r, 0, maxStreamRecordBytes)
+	defer lines.Close()
+	var o jscan.Object
+	for lines.Next(context.Background()) {
+		if len(lines.Raw) == 0 && !lines.Long {
+			continue
+		}
+		ok := o.Parse(lines.Raw)
+		rec := transcriptRecord{o.Str("type"), o.Int("step_index"), o.Str("created_at"), o.Str("model"), o.Str("response_id"),
+			o.Int("input_tokens"), o.Int("cache_read_tokens"), o.Int("output_tokens")}
+		switch {
+		case !ok || o.Bad != "" || min(rec.InputTokens, rec.CacheReadTokens, rec.OutputTokens) < 0:
+			t.skipped, t.partial = t.skipped+1, true
+		case strings.TrimSpace(rec.ResponseID) == "":
+			t.partial = t.partial || rec.Type == "PLANNER_RESPONSE" || rec.total() > 0
+		case rec.total() > 0:
+			t.calls = append(t.calls, rec)
+		}
+	}
+	return t, lines.Err()
+}
+
+func collectTranscript(f io.Reader, conversation string, next *model.SourceCheckpoint) (adapter.Observation, error) {
+	t, err := readTranscript(f)
 	if err != nil {
-		return streamReadResult{}, err
+		return adapter.Observation{}, fmt.Errorf("agy: read %s: %w", next.SourcePath, err)
 	}
-	defer f.Close()
-
-	models := make(map[string]string)
-	latest := make(map[string]model.AggregateSnapshot)
-	steps := make(map[string]int64)
-	out := streamReadResult{LastStep: make(map[string]int64)}
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64<<10), maxStreamRecordBytes)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var rec streamRecord
-		if err := json.Unmarshal(line, &rec); err != nil {
-			out.Skipped++
-			continue
-		}
-		switch rec.Event {
-		case "init":
-			if rec.ConversationID == "" || rec.Init == nil || rec.Init.Model == "" {
-				out.FormatErr = errors.Join(out.FormatErr, streamFormatError("init record missing conversation_id or init.model"))
-				continue
-			}
-			models[rec.ConversationID] = rec.Init.Model
-		case "step_update":
-			// Its usage is the current step only. The result record below is the
-			// authoritative cumulative conversation counter.
-			if rec.StepUpdate != nil {
-				steps[rec.StepUpdate.ConversationID] = max(steps[rec.StepUpdate.ConversationID], rec.StepUpdate.StepIndex)
-			}
-		case "result":
-			if rec.Result == nil || rec.Result.ConversationID == "" || rec.Result.Status == "" || rec.Result.NumTurns <= 0 {
-				out.FormatErr = errors.Join(out.FormatErr, streamFormatError("result record missing conversation_id, status, or num_turns"))
-				continue
-			}
-			if rec.Result.Usage == nil {
-				if strings.EqualFold(rec.Result.Status, "SUCCESS") {
-					out.FormatErr = errors.Join(out.FormatErr, streamFormatError("successful result record missing usage"))
-				}
-				continue
-			}
-			modelName := models[rec.Result.ConversationID]
-			if modelName == "" {
-				out.FormatErr = errors.Join(out.FormatErr, streamFormatError("result record has no matching init.model"))
-				continue
-			}
-			u, err := normalizeStreamUsage(rec.Result.Usage)
-			if err != nil {
-				out.FormatErr = errors.Join(out.FormatErr, err)
-				continue
-			}
-			out.LastStep[rec.Result.ConversationID] = math.MaxInt64
-			if step, ok := steps[rec.Result.ConversationID]; ok {
-				out.LastStep[rec.Result.ConversationID] = step
-			}
-			raw, _ := json.Marshal(struct {
-				Model    string      `json:"model"`
-				NumTurns int64       `json:"num_turns"`
-				Usage    streamUsage `json:"usage"`
-			}{Model: modelName, NumTurns: rec.Result.NumTurns, Usage: u})
-			latest[rec.Result.ConversationID] = model.AggregateSnapshot{
-				Tool:            model.ToolAgy,
-				Key:             rec.Result.ConversationID,
-				Model:           modelName,
-				Provider:        model.ProviderGoogle,
-				SessionID:       rec.Result.ConversationID,
-				Project:         metaProject,
-				ObservedTime:    now,
-				InputTokens:     u.InputTokens,
-				OutputTokens:    u.OutputTokens,
-				CacheReadTokens: u.CacheReadTokens,
-				ReasoningTokens: u.ThinkingTokens,
-				TotalTokens:     u.TotalTokens + u.CacheReadTokens,
-				SourcePath:      path,
-				Raw:             string(raw),
-			}
-		case "":
-			out.FormatErr = errors.Join(out.FormatErr, streamFormatError("record missing event discriminator"))
-		default:
-			// Additive event kinds are forward-compatible and carry no usage.
-		}
+	events := make([]model.UsageEvent, len(t.calls))
+	for i, rec := range t.calls {
+		raw, _ := json.Marshal(rec)
+		events[i] = model.UsageEvent{
+			Tool: model.ToolAgy, Model: rec.Model, Provider: model.ProviderGoogle, SessionID: conversation, Project: project,
+			EventTime:   cmp.Or(jscan.ParseTime(rec.CreatedAt), time.Unix(0, next.MTimeNS).UTC()),
+			InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens, CacheReadTokens: rec.CacheReadTokens, TotalTokens: rec.total(),
+			RequestID: rec.ResponseID, SourcePath: next.SourcePath, DedupKey: model.ToolAgy + "|" + rec.ResponseID,
+			Kind: model.KindUsage, Raw: string(raw)}
 	}
-	out.ScanErr = scanner.Err()
-
-	ids := make([]string, 0, len(latest))
-	for id := range latest {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		s := latest[id]
-		if s.InputTokens != 0 || s.OutputTokens != 0 || s.ReasoningTokens != 0 || s.CacheReadTokens != 0 || s.TotalTokens != 0 {
-			out.Snapshots = append(out.Snapshots, s)
-		}
-	}
-	return out, nil
+	return adapter.Observation{Events: events, Checkpoint: next}, problems(next.SourcePath, t.skipped, nil)
 }
 
-// normalizeStreamUsage validates one cumulative usage object. input_tokens holds
-// the uncached input only, and total_tokens is input + output without the cache
-// reads. The 1.6.4 capture proves it: one call reports input 2,777 beside
-// cache_read 11,903. Cache reads can therefore be larger than the input.
-func normalizeStreamUsage(raw *streamUsageRecord) (streamUsage, error) {
-	if raw.InputTokens == nil || raw.OutputTokens == nil || raw.ThinkingTokens == nil || raw.CacheReadTokens == nil || raw.TotalTokens == nil {
-		return streamUsage{}, streamFormatError("usage is missing a required token counter")
+// subtractTranscripts removes from a cumulative snapshot the calls that the transcripts of
+// the conversation report themselves, below the step limit of the result if there is one.
+// The remainder does not change while the conversation grows, so the ledger never sees the
+// counter fall. ok is false when nothing remains.
+func subtractTranscripts(s model.AggregateSnapshot, roots []string, limit int64) (rest model.AggregateSnapshot, ok bool, err error) {
+	seen, complete := make(map[string]bool), false
+	for _, root := range roots {
+		if root == "" || s.SessionID != filepath.Base(s.SessionID) {
+			break // the id is no directory name, so no transcript can exist
+		}
+		path := transcriptPath(root, s.SessionID)
+		fi, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) || err == nil && !fi.Mode().IsRegular() {
+			continue // an open of a named pipe would block
+		}
+		f, err := os.Open(path) // it reports a failure of the stat again
+		if err != nil {
+			return s, false, err
+		}
+		t, err := readTranscript(f)
+		f.Close()
+		if err != nil {
+			return s, false, err
+		}
+		complete = complete || !t.partial
+		for _, call := range t.calls {
+			if (limit == 0 || call.StepIndex < limit) && !seen[call.ResponseID] {
+				seen[call.ResponseID] = true
+				s.InputTokens -= call.InputTokens
+				s.CacheReadTokens -= call.CacheReadTokens
+				s.OutputTokens -= call.OutputTokens
+			}
+		}
 	}
-	u := streamUsage{
-		InputTokens:     *raw.InputTokens,
-		OutputTokens:    *raw.OutputTokens,
-		ThinkingTokens:  *raw.ThinkingTokens,
-		CacheReadTokens: *raw.CacheReadTokens,
-		TotalTokens:     *raw.TotalTokens,
+	if len(seen) == 0 || complete {
+		return s, len(seen) == 0, nil
 	}
-	if u.InputTokens < 0 || u.OutputTokens < 0 || u.ThinkingTokens < 0 || u.CacheReadTokens < 0 || u.TotalTokens < 0 {
-		return streamUsage{}, streamFormatError("usage contains a negative counter")
-	}
-	if u.TotalTokens != u.InputTokens+u.OutputTokens {
-		return streamUsage{}, streamFormatError("usage total_tokens does not equal input_tokens + output_tokens")
-	}
-	if u.ThinkingTokens > u.OutputTokens {
-		return streamUsage{}, streamFormatError("usage thinking_tokens exceeds output_tokens")
-	}
-	return u, nil
-}
-
-func streamFormatError(detail string) error {
-	return fmt.Errorf("%s: %w", detail, adapter.ErrSourceFormat)
+	s.InputTokens, s.CacheReadTokens, s.OutputTokens = max(s.InputTokens, 0), max(s.CacheReadTokens, 0), max(s.OutputTokens, 0)
+	s.ReasoningTokens = min(s.ReasoningTokens, s.OutputTokens)
+	s.TotalTokens = s.InputTokens + s.CacheReadTokens + s.OutputTokens
+	return s, s.TotalTokens > 0, nil
 }

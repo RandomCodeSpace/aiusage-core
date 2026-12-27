@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -670,4 +671,35 @@ func rawDB(t *testing.T, path string) *sql.DB {
 	}
 	t.Cleanup(func() { db.Close() })
 	return db
+}
+
+func TestConcurrentFirstOpenDoesNotFailNoSuchTable(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		path := filepath.Join(t.TempDir(), "race.db")
+		const workers = 8
+		start := make(chan struct{})
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				<-start
+				st, err := Open(path)
+				if err != nil {
+					errs <- err
+					return
+				}
+				errs <- st.Close()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil && strings.Contains(err.Error(), "no such table") {
+				t.Fatalf("round %d: concurrent first Open failed with schema_meta race: %v", round, err)
+			}
+		}
+	}
 }

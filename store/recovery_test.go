@@ -939,3 +939,42 @@ func closedFreshStore(t *testing.T) string {
 	}
 	return path
 }
+
+func TestOpenNewerOrDamagedSchemaDoesNotMutateJournalMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "future_v10.db")
+	raw := rawDB(t, path)
+	if _, err := raw.Exec(`PRAGMA journal_mode=DELETE;
+		CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		INSERT INTO schema_meta VALUES ('schema_version', '10');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before[18] != 1 || before[19] != 1 {
+		t.Fatalf("setup header = [%d %d], want DELETE mode [1 1]", before[18], before[19])
+	}
+	if st, err := Open(path); !errors.Is(err, ErrSchemaNewer) {
+		if st != nil {
+			st.Close()
+		}
+		t.Fatalf("Open(v10) err = %v, want ErrSchemaNewer", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after[18] != 1 || after[19] != 1 || sha256.Sum256(before) != sha256.Sum256(after) {
+		t.Fatalf("Open(v10) mutated database header=[%d %d]", after[18], after[19])
+	}
+	for _, sidecar := range []string{path + "-wal", path + "-shm"} {
+		if _, err := os.Stat(sidecar); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Open(v10) created sidecar %s (err=%v)", sidecar, err)
+		}
+	}
+}

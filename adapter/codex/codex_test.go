@@ -555,3 +555,24 @@ func TestDiscoverSkipsDanglingSymlinks(t *testing.T) {
 		t.Error("discovery dropped a symlink that resolves to a real session file")
 	}
 }
+
+func TestDiscoverPathWithComma(t *testing.T) {
+	t.Setenv(HomeEnv, "")
+	base := filepath.Join(t.TempDir(), "user,comma")
+	sessDir := filepath.Join(base, ".codex", "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(sessDir, "rollout-1.jsonl")
+	if err := os.WriteFile(file, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcs, err := New().Discover(context.Background(), adapter.DiscoverConfig{Home: base})
+	if err != nil || len(srcs) != 1 || srcs[0].Path != file {
+		t.Fatalf("home with comma: srcs=%+v err=%v", srcs, err)
+	}
+	srcs, err = New().Discover(context.Background(), adapter.DiscoverConfig{Overrides: map[string]string{model.ToolCodex: filepath.Join(base, ".codex")}})
+	if err != nil || len(srcs) != 1 || srcs[0].Path != file {
+		t.Fatalf("override with comma: srcs=%+v err=%v", srcs, err)
+	}
+}

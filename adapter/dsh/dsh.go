@@ -1,83 +1,24 @@
-// Package dsh implements an event-level adapter for DSH, the DeepSeek Harness.
+// Package dsh reads the session logs of DSH, the DeepSeek Harness:
+// sessions/<project>/<session>/session[.vN].jsonl[.zstd] below DSH_HOME (default
+// ~/.dsh). A compressed log is a series of independent zstd frames.
 //
-// SURFACE. DSH keeps one append-only session log per session at
-// ${DSH_HOME:-~/.dsh}/sessions/<project-dir>/<session-dir>/session.jsonl.zstd.
-// Format version 0 uses that name. Later formats use session.vN.jsonl.zstd (0.3.0
-// writes v4). When a new DSH continues an old session, it writes the complete
-// history again to a new file and keeps the old file. All files of a session are
-// read: message ids survive the migration, so the copies collapse, and an older
-// DSH can still append to the older file.
-// The default physical encoding is a concatenation of independent Zstandard
-// frames — one checksummed frame for the header line, then one per durable
-// append batch — so the file is JSONL only after decompression. A backend
-// configured `compression: none` writes the same logical lines as plain
-// session.jsonl instead, and discovery accepts both spellings. This is the
-// second zstd surface in the harness matrix (codex is the other) and, unlike
-// codex's, it is compressed BY DEFAULT: a reader without a zstd decoder sees
-// nothing at all here rather than losing only cold sessions.
+// When a new DSH continues an old session, it writes the history again to a file
+// of its own format and keeps the old one. A fork starts with a copy of the log of
+// its parent. All files are read, because the keys come from message ids, which
+// the copies keep.
 //
-// WHAT IS READ. Accounting and identity records, by name:
+// DSH reports the usage of a call two times: in a stream chunk and in the
+// assistant message. Only the message counts. A failed call has no message, so the
+// last usage chunk of its attempt counts.
 //
-//   - `session`          — the immutable header line: session id, cwd, agent preset.
-//   - `assistant/message` — one completed model call: `data.usage` plus the
-//     provider/model that served it. It is the ONLY usage record of format 0.
-//   - `assistant/attempt` — a failed or cancelled model call (format 2 and later).
-//     The last usage chunk of its embedded stream is what the provider billed.
-//   - `compaction/summary` — the model call that wrote a compaction summary, with
-//     its own usage. It is read from format 1 on; format 0 keeps its old result.
-//   - `tool/call`         — one tool invocation the model requested, named and
-//     correlated to its step.
-//   - `request/context`   — provider/model fallback for a later completed call.
-//   - `assistant/chunk`   — usage-chunk sequence numbers only, to detect a
-//     completed message that lost its reported accounting (formats 0 and 1).
-//   - `session/end-seed`  — the end of the inherited events of a fork (format 2
-//     and later).
-//
-// Everything else — user prompts, tool results, packed chunk rows, request
-// headers with their system prompt and tool schemas — is ignored by TYPE, so
-// content never enters a decode in the first place.
-//
-// SPLIT-IDENTITY TRAP (confirmed live). The same model call reports its usage
-// TWICE: once as an `assistant/chunk` whose `chunk.type` is "usage", and once
-// as the step's `assistant/message` `data.usage`. The numbers are identical —
-// DSH's own token meter says so ("a final assistant-message usage for the same
-// (turn, step) replaces that sample instead of double-counting it"). This
-// adapter counts ONLY `assistant/message`. The message's `sourceEventSeqs` names
-// every chunk seq it collapses, including that usage chunk, and is kept in the
-// audit payload as the evidence that the collapse happened. Since format 2 the
-// message embeds that stream in `data.stream` instead, and names no chunks.
-//
-// TOKEN ACCOUNTING. DSH's TokenUsage counts are DISJOINT: `inputTokens` is
-// UNCACHED input, with cached input reported separately as `cacheReadTokens`
-// and `cacheWriteTokens` (billed input is the sum of the three), and
-// `reasoningTokens` is a subdivision of `outputTokens` that is never added
-// again. So the components map straight onto the Anthropic-style ledger columns
-// and the total is their sum. `totalTokens`, which newer versions add, is the
-// same sum.
-//
-// FORK SEEDS. A forked session's log opens with its parent's leading events
-// copied VERBATIM under a new session id, and `seedLength` counts them. Usage
-// and activity keys are minted from the message identity, so those copies
-// COLLAPSE onto the originals. Turn context cannot ride that: its value comes
-// from the session HEADER, and the two headers can disagree about the very
-// records they share, so the seeded prefix records no context here and leaves
-// those turns to the log that owns them. See header.seeded.
-//
-// COST ATTRIBUTION. A DSH step is, by the harness's own definition, "one model
-// call plus the tool executions it requested", and every `tool/call` carries the
-// (turn, step) it belongs to. So a call joins its usage row EXACTLY, with no
-// timestamp guessing: the usage row is the `assistant/message` of the same
-// (turn, step). When a step somehow carries no assistant message, or more than
-// one, the calls are emitted UNATTRIBUTED rather than attached to a guess.
-//
-// CRITICAL: strictly read-only. Files are opened O_RDONLY, never written,
-// locked, rotated or repaired — DSH's own loader repairs a torn tail, and this
-// adapter must never be the thing that does it.
+// The token counts are disjoint, and reasoning is a part of the output. A step is
+// one model call with the tools it asked for, so a tool call and the usage that
+// paid for it share their (turn, step).
 package dsh
 
 import (
-	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,7 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -95,56 +36,28 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/find"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/jscan"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/tail"
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
-// HomeEnv names the environment variable that moves the DSH home, and with it
-// every session log this adapter reads. Exported for the same reason
-// claudecode.ConfigDirEnv and codex.HomeEnv are: what gets collected is decided
-// here, not by the defaults, and a supervised install must account for that.
-//
-// NOTE FOR THE INTEGRATOR: add dsh.HomeEnv to cmd.discoveryEnv(). Until then
-// TestDiscoveryEnvCoversEveryAdapterVariable fails by design — it reads the
-// adapter sources precisely so a new discovery variable cannot be forgotten.
+// HomeEnv names the variable that moves the DSH home. It can be a list.
 const HomeEnv = "DSH_HOME"
 
 const (
-	// defaultHomeDir is the DSH home relative to the user's home directory.
-	defaultHomeDir = ".dsh"
-	// dirSessions is the sessions root inside the DSH home.
-	dirSessions = "sessions"
-	// transcriptPlain and transcriptZstd are the only two file names a session
-	// directory may hold a format 0 transcript under. DSH's own discovery reads
-	// the fixed transcript name and rejects flat <project>/<id>.jsonl artifacts
-	// rather than ignoring them; matching that keeps a stray file from becoming a
-	// source.
+	defaultHomeDir  = ".dsh"
+	dirSessions     = "sessions"
 	transcriptPlain = "session.jsonl"
 	transcriptZstd  = "session.jsonl.zstd"
+
+	maxDecoded = 1 << 30   // bytes of one decompressed log
+	maxWindow  = 128 << 20 // the largest zstd window that DSH itself reads
+	maxLine    = 64 << 20
 )
 
-// versionedTranscript matches the file names of format 1 and later. DSH writes
-// the number without leading zeros.
+// versionedTranscript matches the names from format 1 on.
 var versionedTranscript = regexp.MustCompile(`^session\.v[1-9][0-9]*\.jsonl(\.zstd)?$`)
-
-// maxDecoded bounds the bytes read out of one decompressed transcript. A zstd
-// frame can expand by orders of magnitude, and a truncated or malformed file is
-// exactly the case this adapter is required to tolerate rather than error on —
-// so the read is bounded instead of trusted. One gigabyte of JSONL is far past
-// any real session and small enough that hitting it is a fault, not a workload.
-const maxDecoded = 1 << 30
-
-// Record types this adapter reads. The set is an ALLOW-LIST: an unknown type is
-// skipped before its `data` is decoded, so a record carrying prompt text, a
-// tool result or a system prompt never becomes a value in this process.
-const (
-	typeSession   = "session"
-	typeAssistant = "assistant/message"
-	typeToolCall  = "tool/call"
-	typeReqCtx    = "request/context"
-	typeAttempt   = "assistant/attempt"
-	typeSummary   = "compaction/summary"
-	typeEndSeed   = "session/end-seed"
-)
 
 // Adapter reads DSH session logs. Read-only.
 type Adapter struct{}
@@ -158,263 +71,202 @@ func (Adapter) ID() string { return model.ToolDSH }
 // DisplayName returns the human-friendly name.
 func (Adapter) DisplayName() string { return "DSH" }
 
-// Capabilities declares what this project can say about DSH.
-//
-// Cost is COMPUTED: nothing here calls SetCost. Activity is an EXACT join —
-// the call and the usage object it was billed under come from the same record,
-// so every activity row names the usage row that paid for it.
+// Capabilities declares exact activity: a call and its usage share their step.
 func (Adapter) Capabilities() model.ToolCapability {
 	return model.ToolCapability{
-		Tool:      model.ToolDSH,
-		Cost:      model.CostComputed,
-		Activity:  model.ActivityExact,
-		Reasoning: model.ReasoningReportFor(model.ToolDSH),
-		Tier:      model.TierLive,
+		Tool: model.ToolDSH, Cost: model.CostComputed, Activity: model.ActivityExact,
+		Reasoning: model.ReasoningReportFor(model.ToolDSH), Tier: model.TierLive,
 	}
 }
 
-// homes returns the configured DSH home directories. DSH_HOME may be a
-// comma-separated list; otherwise the discovery root (override or ~/.dsh).
-func (a Adapter) homes(cfg adapter.DiscoverConfig) []string {
-	if env := strings.TrimSpace(os.Getenv(HomeEnv)); env != "" {
-		var out []string
-		for _, p := range strings.Split(env, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				out = append(out, p)
-			}
+// Discover lists the logs of every home. The name of a project directory is a
+// shortened path, so the project comes from the header of the log.
+func (Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
+	homes := find.Roots(os.Getenv(HomeEnv))
+	if len(homes) == 0 {
+		def := ""
+		if cfg.Home != "" {
+			def = filepath.Join(cfg.Home, defaultHomeDir)
 		}
-		if len(out) > 0 {
-			return out
-		}
+		homes = []string{cfg.Root(model.ToolDSH, def)}
 	}
-	def := ""
-	if cfg.Home != "" {
-		def = filepath.Join(cfg.Home, defaultHomeDir)
+	srcs := find.Sources{Tool: model.ToolDSH, Class: model.EventLevel}
+	match := func(name string) bool {
+		return name == transcriptPlain || name == transcriptZstd || versionedTranscript.MatchString(name)
 	}
-	return []string{cfg.Root(model.ToolDSH, def)}
-}
-
-// Discover locates every session transcript under <home>/sessions.
-//
-// The layout is <sessions>/<project-dir>/<session-dir>/session[.vN].jsonl[.zstd].
-// The project directory encodes the session's cwd lossily (separators replaced,
-// truncated to a filesystem component limit), so it is NOT parsed for the
-// project: the header line inside the transcript carries the absolute cwd
-// verbatim and is the only honest source for it. The walk is depth-agnostic and
-// matches on the fixed transcript file names alone, which keeps a project
-// directory rename or a deeper layout from silently emptying discovery.
-func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
-	seen := make(map[string]struct{})
-	var srcs []adapter.Source
-
-	for _, home := range a.homes(cfg) {
-		if home == "" {
-			continue
-		}
-		root := filepath.Join(home, dirSessions)
-		if !adapter.IsDir(root) {
-			// A root configured directly at the sessions directory is still a
-			// sessions directory; anything else has nothing to walk.
-			root = home
-		}
-		if !adapter.IsDir(root) {
-			continue
-		}
-		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err != nil {
-				// Skip unreadable entries; never fail the whole walk.
-				if d != nil && d.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if d.IsDir() {
-				return nil
-			}
-			if name := d.Name(); name != transcriptPlain && name != transcriptZstd && !versionedTranscript.MatchString(name) {
-				return nil
-			}
-			if !adapter.WalkEntryIsFile(d, path) {
-				return nil
-			}
-			if _, dup := seen[path]; dup {
-				return nil
-			}
-			seen[path] = struct{}{}
-			srcs = append(srcs, adapter.Source{
-				Tool:  model.ToolDSH,
-				Class: model.EventLevel,
-				Path:  path,
-				Label: "dsh session " + filepath.Base(filepath.Dir(path)),
-				Meta:  map[string]string{"root": root},
+	for _, home := range homes {
+		if home != "" {
+			root := find.Sub(home, dirSessions)
+			_ = find.Walk(ctx, root, match, func(path string, _ fs.DirEntry) {
+				srcs.Add(path, "dsh session "+filepath.Base(filepath.Dir(path)), map[string]string{"root": root})
 			})
-			return nil
-		})
+		}
 	}
-	sort.Slice(srcs, func(i, j int) bool { return srcs[i].Path < srcs[j].Path })
-	return srcs, nil
+	slices.SortFunc(srcs.List, func(a, b adapter.Source) int { return strings.Compare(a.Path, b.Path) })
+	return srcs.List, nil
 }
 
-// Collect reads one session transcript in full.
+// Collect reads one log in full.
 func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Observation, error) {
 	return a.CollectIncremental(ctx, src, nil)
 }
 
-// CollectIncremental gates the transcript on size+mtime: an unchanged file is
-// not opened at all. Any change re-reads the WHOLE file.
-//
-// There is deliberately no tail read. The default artifact is a stream of
-// independent zstd frames whose boundaries are not derivable from a byte offset
-// without parsing every block header, and DSH's crash recovery may TRUNCATE and
-// RE-ENCODE the tail in place, which would leave a stored offset pointing into
-// the middle of a rewritten frame. Re-reading is correct in both cases and the
-// store collapses the re-derived dedup keys; the cost is one small file per
-// changed session per cycle. A nil cp is a full read.
-func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
-	fi, err := os.Stat(src.Path)
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("dsh: stat %s: %w", src.Path, err)
+// CollectIncremental skips an unchanged log and reads any other in full: DSH can
+// encode the end of a log again, so an offset into it does not stay valid.
+func (Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
+	if tail.UnchangedPath(cp, src.Path) {
+		return adapter.Observation{}, nil
 	}
-	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
-	if cp != nil && cp.Size == size && cp.MTimeNS == mtimeNS {
-		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
-	}
-
-	res, err := readTranscript(ctx, src.Path, fi.ModTime().UTC())
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("dsh: read %s: %w", src.Path, err)
-	}
-
-	obs := adapter.Observation{
-		Events:       res.events,
-		Activity:     res.activity,
-		TurnContexts: res.contexts,
-	}
-	if res.scanErr == nil && res.formatErr == nil {
-		// The read reached the end of the stream. Skipped lines are permanently
-		// unparseable rather than unread, so the checkpoint may advance; a scan
-		// that aborted withholds it, and the unread remainder is picked up next
-		// cycle.
-		obs.Checkpoint = &model.SourceCheckpoint{
-			Tool: model.ToolDSH, SourcePath: src.Path, Size: size, MTimeNS: mtimeNS,
+	return tail.Open("dsh", src.Path, func(f io.ReadSeeker, fi os.FileInfo) (adapter.Observation, error) {
+		var r io.Reader = f
+		if strings.HasSuffix(src.Path, ".zstd") {
+			dec, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxWindow))
+			if err != nil {
+				return adapter.Observation{}, fmt.Errorf("dsh: read %s: %w", src.Path, err)
+			}
+			defer dec.Close()
+			r = &boundedReader{r: dec, left: maxDecoded}
 		}
-	}
-	if res.formatErr != nil {
-		return obs, errors.Join(fmt.Errorf("dsh: %s: %w", src.Path, res.formatErr), res.scanErr)
-	}
-	switch {
-	case res.scanErr != nil && res.skipped > 0:
-		return obs, fmt.Errorf("dsh: partial read of %s (%d unparseable record(s) skipped): %w", src.Path, res.skipped, res.scanErr)
-	case res.scanErr != nil:
-		return obs, fmt.Errorf("dsh: partial read of %s: %w", src.Path, res.scanErr)
-	case res.skipped > 0:
-		return obs, fmt.Errorf("dsh: skipped %d unparseable record(s) in %s", res.skipped, src.Path)
-	}
-	return obs, nil
+		t := transcript{path: src.Path, mtime: fi.ModTime().UTC(), steps: map[step]*anchor{}, usageSeqs: map[int64]bool{}}
+		unread := t.read(ctx, r)
+		var errs []error
+		if t.format != nil {
+			errs = append(errs, fmt.Errorf("dsh: %s: %w", src.Path, t.format))
+		}
+		if unread != nil {
+			errs = append(errs, fmt.Errorf("dsh: partial read of %s: %w", src.Path, unread))
+		}
+		if len(errs) == 0 {
+			t.obs.Checkpoint = tail.Checkpoint(model.ToolDSH, src.Path, fi, 0, "")
+		}
+		if t.skipped > 0 {
+			errs = append(errs, fmt.Errorf("dsh: skipped %d unparseable record(s) in %s", t.skipped, src.Path))
+		}
+		return t.obs, errors.Join(errs...)
+	})
 }
 
-// --- decode shapes -------------------------------------------------------
-//
-// PRIVACY BY SHAPE. These structs ARE the privacy boundary. encoding/json
-// discards every key they do not name, so a field that does not exist here
-// cannot become a value anywhere in this process. Note what is deliberately
-// absent: toolCall has no `arguments`, assistantData.message has no `content`,
-// and there is no shape at all for user/message, tool/result or request/header.
+var errTooLarge = fmt.Errorf("decompressed transcript exceeds %d bytes", int64(maxDecoded))
 
-// header is the transcript's first logical line: the immutable SessionHeader.
+// boundedReader ends a stream that is too large with an error. An end of file
+// would look like a complete read.
+type boundedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		return 0, errTooLarge
+	}
+	n, err := b.r.Read(p[:min(int64(len(p)), b.left)])
+	b.left -= int64(n)
+	return n, err
+}
+
+// The types below are the complete list of what is read. They have no member for
+// a text, an argument, a result or a prompt, so none of these becomes a value.
+
 type header struct {
-	Type        string `json:"type"`
-	Version     int64  `json:"version"`
-	ID          string `json:"id"`
-	CreatedAt   int64  `json:"createdAt"`
-	CWD         string `json:"cwd"`
-	AgentPreset string `json:"agentPreset"`
-	// SeedLength is how many LEADING EVENTS of this log were copied verbatim
-	// from the parent named by parentSession. It is what separates the replayed
-	// ancestor prefix from the session's own suffix; see header.seeded.
-	SeedLength int64 `json:"seedLength"`
-	// ParentSession and IsSeeded describe a fork since format 2. The last
-	// session/end-seed record with inherited=true ends the copied prefix there.
-	ParentSession string `json:"parentSession"`
-	IsSeeded      bool   `json:"isSeeded"`
+	version, createdAt, seedLength int64
+	id, cwd, agentPreset, parent   string
+	// A fork starts with copied records: seedLength of them in formats 0 and 1.
+	// Later formats set isSeeded, and session/end-seed ends the copy.
+	isSeeded bool
 }
 
-// seeded reports whether a record at this seq is part of the fork seed — the
-// parent's leading events, copied verbatim into this log — rather than one of
-// this session's own.
-//
-// This matters for exactly one fact: agentPreset. It is a HEADER field, so
-// every record in the file would otherwise inherit it, and the seeded prefix's
-// records did not run under it. DSH sets the child's header from the parent's
-// LIVE scope chain rather than the parent's header, precisely because a parent
-// that recomposed while blank runs on a newer preset than its header names — so
-// the two headers CAN disagree about turns that appear in both files. Since a
-// replayed record keeps the parent's message id, both files derive the same
-// usage dedup key, and usage_turn_context is keyed (usage_dedup_key, dimension)
-// with ON CONFLICT DO NOTHING: whichever transcript the walk reaches first wins
-// silently, which is the ancestor's turns labelled with the fork's composition
-// about half the time. Withholding the seeded prefix's context leaves those
-// turns to the session that actually owns them.
-//
-// The predicate is DSH's own — `seq >= header.seedLength` is what its subagent
-// projection uses to prove a record "comes from the child's OWN log suffix ...
-// and not from a fork seed's replayed ancestor descriptor", and seedLength is
-// an index into the event array (`events[i].seq === i`, seqs contiguous).
-// A record with NO seq in a seeded log cannot be shown to be its own, so it is
-// treated as replayed: a missing context is recoverable from the parent, a
-// wrong one is not.
-func (h header) seeded(seq *int64) bool {
-	return h.SeedLength > 0 && (seq == nil || *seq < h.SeedLength)
-}
-
-// envelope is the common part of every storage record. `data` is left raw so it
-// is only decoded once the type is known to be one this adapter reads.
 type envelope struct {
-	Type string          `json:"type"`
-	Seq  *int64          `json:"seq"`
-	Time int64           `json:"time"`
-	Data json.RawMessage `json:"data"`
-	// SourceEventSeqs names the earlier event seqs this record collapses. On an
-	// assistant/message those are the assistant/chunk seqs — INCLUDING the usage
-	// chunk that reports the same numbers — which makes it the evidence that the
-	// split identity was collapsed rather than counted twice. Integers only.
-	SourceEventSeqs seqRanges `json:"sourceEventSeqs"`
+	kind   string
+	seq    int64 // -1 without a number
+	time   int64
+	data   jscan.Value
+	chunks seqRanges // the stream chunks that a message replaces
 }
 
-// seqRanges is a list of event seqs in its stored form. Since 0.1.2-alpha.2 DSH
-// stores three or more consecutive seqs as one [first, last] pair. The ranges are
-// not expanded, because a damaged pair could name any number of seqs.
+// step names one model call of a session.
+type step struct{ turn, step int64 }
+
+type messageSource struct{ provider, model, responseModel, responseID string }
+
+type assistantData struct {
+	step
+	id       string
+	source   messageSource
+	usage    tokenUsage
+	stream   tokenUsage // the last usage chunk of the embedded stream, which is final
+	streamAt int64
+}
+
+type toolCallData struct {
+	step
+	id, name string
+}
+
+type summaryData struct {
+	id, provider, model string
+	usage               tokenUsage
+}
+
+type (
+	attemptData    = assistantData // without a message
+	requestCtxData = summaryData   // only provider and model
+	auditUsage     = tokenUsage
+)
+
+// tokenUsage has the counts in the order of usageKeys.
+type tokenUsage struct {
+	given bool // there is a usage object
+	has   [5]bool
+	n     [5]int64
+}
+
+var usageKeys = [5]string{"inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reasoningTokens"}
+
+// reported tells whether the counters that DSH always writes are there. Without
+// this check a renamed counter would read as zero.
+func (u tokenUsage) reported() bool { return u.has[0] && u.has[1] }
+
+// counts returns the counts without negative ones.
+func (u tokenUsage) counts() (n [5]int64) {
+	for i := range n {
+		n[i] = max(u.n[i], 0)
+	}
+	return n
+}
+
+// seqRanges is a list of record numbers. DSH writes three or more in a row as one
+// [first, last] pair. A pair is not expanded: a damaged one can name any number.
 type seqRanges [][2]int64
 
+// UnmarshalJSON accepts numbers and ascending pairs.
 func (r *seqRanges) UnmarshalJSON(b []byte) error {
-	var items []json.RawMessage
-	if err := json.Unmarshal(b, &items); err != nil {
-		*r = seqRanges{}
-		return err
-	}
-	if items == nil {
+	if b[0] == 'n' {
 		return nil
 	}
-	*r = make(seqRanges, 0, len(items))
-	for _, item := range items {
-		var pair []*int64 // a null must not become seq 0
-		var one *int64
-		if err := json.Unmarshal(item, &one); err == nil {
-			pair = []*int64{one, one}
-		} else if err := json.Unmarshal(item, &pair); err != nil {
-			return err
+	*r = seqRanges{}
+	ok := b[0] == '['
+	for item := range jscan.Value(b).Items() {
+		pair := []jscan.Value{item, item}
+		if item[0] == '[' {
+			pair = slices.Collect(item.Items())
 		}
-		if len(pair) != 2 || pair[0] == nil || pair[1] == nil || *pair[0] < 0 || *pair[1] < *pair[0] {
-			return errors.New("sourceEventSeqs entry is not a seq or an ascending pair")
+		if ok = len(pair) == 2; ok {
+			first, isInt := pair[0].Int()
+			last, isInt2 := pair[1].Int()
+			ok = isInt && isInt2 && first >= 0 && first <= last
+			*r = append(*r, [2]int64{first, last})
 		}
-		*r = append(*r, [2]int64{*pair[0], *pair[1]})
+		if !ok {
+			break
+		}
+	}
+	if !ok {
+		return errors.New("sourceEventSeqs entry is not a seq or an ascending pair")
 	}
 	return nil
 }
 
+// MarshalJSON writes the form that DSH uses.
 func (r seqRanges) MarshalJSON() ([]byte, error) {
 	out := make([]any, len(r))
 	for i, pair := range r {
@@ -426,884 +278,451 @@ func (r seqRanges) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// containsAny reports whether the list names one of the seqs. It walks the
-// shorter side.
+// containsAny reports whether the list names one of the seqs.
 func (r seqRanges) containsAny(seqs map[int64]bool) bool {
-	for _, pair := range r {
-		if span := pair[1] - pair[0]; span <= int64(len(seqs)) {
-			for i := int64(0); i <= span; i++ {
-				if seqs[pair[0]+i] {
-					return true
-				}
-			}
-			continue
-		}
-		for seq := range seqs {
-			if seq >= pair[0] && seq <= pair[1] {
-				return true
-			}
+	for seq := range seqs {
+		if slices.ContainsFunc(r, func(pair [2]int64) bool { return seq >= pair[0] && seq <= pair[1] }) {
+			return true
 		}
 	}
 	return false
 }
 
-// tokenUsage is DSH's TokenUsage. The counts are disjoint: InputTokens is
-// UNCACHED input, CacheRead/CacheWrite are the rest of billed input, and
-// ReasoningTokens is a subdivision of OutputTokens.
-type tokenUsage struct {
-	InputTokens     *int64 `json:"inputTokens"`
-	OutputTokens    *int64 `json:"outputTokens"`
-	CacheReadTokens *int64 `json:"cacheReadTokens"`
-	CacheWriteTok   *int64 `json:"cacheWriteTokens"`
-	ReasoningTokens *int64 `json:"reasoningTokens"`
+// auditRecord is the complete list of what UsageEvent.Raw keeps.
+type auditRecord struct {
+	step
+	id     string
+	source messageSource
+	usage  auditUsage
 }
 
-// reported tells whether both counters that DSH always writes are present. Without
-// this check a renamed counter reads as zero.
-func (u tokenUsage) reported() bool {
-	return u.InputTokens != nil && u.OutputTokens != nil
-}
-
-func (u tokenUsage) allZero() bool {
-	return deref(u.InputTokens) == 0 && deref(u.OutputTokens) == 0 &&
-		deref(u.CacheReadTokens) == 0 && deref(u.CacheWriteTok) == 0 &&
-		deref(u.ReasoningTokens) == 0
-}
-
-// messageSource is the assistant message's provenance. `model` is the provider
-// model id that produced the message; `replayState.responseModel` is what the
-// provider said it actually served, which can differ from the routed id and is
-// kept for audit only.
-type messageSource struct {
-	Provider    string `json:"provider"`
-	Model       string `json:"model"`
-	ReplayState struct {
-		responseIdentity
-		// Since 0.1.0-rc.7 the same two fields are one level deeper.
-		Response responseIdentity `json:"response"`
-	} `json:"replayState"`
-}
-
-type responseIdentity struct {
-	ResponseModel string `json:"responseModel"`
-	ResponseID    string `json:"responseId"`
-}
-
-func (s messageSource) response() responseIdentity {
-	if s.ReplayState.Response != (responseIdentity{}) {
-		return s.ReplayState.Response
-	}
-	return s.ReplayState.responseIdentity
-}
-
-// assistantData is the `assistant/message` payload. `message` deliberately
-// exposes only its identity and provenance: there is no `content` field, so the
-// model's text and its tool-call arguments are discarded at the decode.
-type assistantData struct {
-	Turn    int64 `json:"turn"`
-	Step    int64 `json:"step"`
-	Message struct {
-		ID     string        `json:"id"`
-		Source messageSource `json:"source"`
-	} `json:"message"`
-	Usage  *tokenUsage `json:"usage"`
-	Stream streamUsage `json:"stream"`
-}
-
-// streamUsage is the model stream that a message or attempt embeds since format
-// 2. Only the usage chunks have a field here; the text and argument records have
-// none.
-type streamUsage []struct {
-	Time  int64 `json:"time"`
-	Chunk struct {
-		Type  string      `json:"type"`
-		Usage *tokenUsage `json:"usage"`
-	} `json:"chunk"`
-}
-
-// last returns the last usage chunk and its time. The last one is final. A usage
-// chunk without its counters gives an empty usage, not nil.
-func (s streamUsage) last() (*tokenUsage, int64) {
-	for i := len(s) - 1; i >= 0; i-- {
-		if c := s[i].Chunk; c.Type == "usage" {
-			if c.Usage == nil {
-				c.Usage = &tokenUsage{}
-			}
-			return c.Usage, s[i].Time
+func (a auditRecord) text(env envelope) string {
+	var w, usage jscan.Writer
+	w.Int("seq", env.seq)
+	w.Opt("time", env.time)
+	w.Opt("turn", a.turn)
+	w.Opt("step", a.step.step)
+	w.Str("messageId", a.id)
+	w.Str("provider", a.source.provider)
+	w.Str("model", a.source.model)
+	w.Str("responseModel", a.source.responseModel)
+	w.Str("responseId", a.source.responseID)
+	for i, key := range usageKeys {
+		if a.usage.has[i] {
+			usage.Int(key, a.usage.n[i])
 		}
 	}
-	return nil, 0
+	w.Any("usage", json.RawMessage(usage.String()))
+	if a.id != "" && len(env.chunks) > 0 {
+		w.Any("sourceEventSeqs", env.chunks)
+	}
+	return w.String()
 }
 
-// attemptData is the `assistant/attempt` payload. It has no message, so it names
-// no id and no model.
-type attemptData struct {
-	Turn   int64       `json:"turn"`
-	Step   int64       `json:"step"`
-	Stream streamUsage `json:"stream"`
-}
+// transcript is the state of one read. Its objects are reused.
+type transcript struct {
+	path   string
+	mtime  time.Time
+	header header
 
-// summaryData is the `compaction/summary` payload without the summary text.
-type summaryData struct {
-	CompactionID string      `json:"compactionId"`
-	Provider     string      `json:"provider"`
-	Model        string      `json:"model"`
-	Usage        *tokenUsage `json:"usage"`
-}
-
-// toolCallData is the `tool/call` payload. It has NO `arguments` field, and
-// that is the whole privacy story for activity: the command string, the file
-// path and the prompt the model passed have nowhere to land. `name` is a name
-// (`bash`, `glob`, `mcp__github__create_issue`) and is kept verbatim.
-type toolCallData struct {
-	Turn   int64  `json:"turn"`
-	Step   int64  `json:"step"`
-	CallID string `json:"callId"`
-	Name   string `json:"name"`
-}
-
-// requestCtxData is the `request/context` payload: route metadata only, with no
-// content field of any kind. It is the fallback when an assistant message names
-// no model of its own.
-type requestCtxData struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-}
-
-// --- audit payload -------------------------------------------------------
-
-// auditRecord is the ALLOW-LIST of transcript fields persisted in
-// UsageEvent.Raw: the token counters an audit of the stored accounting needs,
-// the identifiers that tie the row back to its provider request, and the
-// collapsed chunk seqs that prove the duplicate usage chunk was not counted.
-//
-// Everything else the record carries is never read into this shape, so it
-// cannot reach the ledger. This is an allow-list on purpose: stripping known-bad
-// keys out of a whole record would start leaking the day DSH grows a new one.
-type auditRecord struct {
-	Seq             int64      `json:"seq"`
-	Time            int64      `json:"time,omitempty"`
-	Turn            int64      `json:"turn,omitempty"`
-	Step            int64      `json:"step,omitempty"`
-	MessageID       string     `json:"messageId,omitempty"`
-	Provider        string     `json:"provider,omitempty"`
-	Model           string     `json:"model,omitempty"`
-	ResponseModel   string     `json:"responseModel,omitempty"`
-	ResponseID      string     `json:"responseId,omitempty"`
-	Usage           auditUsage `json:"usage"`
-	SourceEventSeqs seqRanges  `json:"sourceEventSeqs,omitempty"`
-}
-
-// auditUsage records the usage block as the transcript reported it: the counts
-// are the provider's, not the values stored in the token columns, so a mismatch
-// between the two stays visible.
-type auditUsage struct {
-	InputTokens     *int64 `json:"inputTokens,omitempty"`
-	OutputTokens    *int64 `json:"outputTokens,omitempty"`
-	CacheReadTokens *int64 `json:"cacheReadTokens,omitempty"`
-	CacheWriteTok   *int64 `json:"cacheWriteTokens,omitempty"`
-	ReasoningTokens *int64 `json:"reasoningTokens,omitempty"`
-}
-
-// --- reading -------------------------------------------------------------
-
-// result is one transcript read.
-type result struct {
-	events   []model.UsageEvent
-	activity []model.ActivityEvent
-	contexts []model.TurnContext
-	skipped  int
-	// scanErr is set when the stream ended early — a torn zstd tail, an
-	// unreadable remainder, the decoded-size bound. It withholds the checkpoint.
-	scanErr    error
-	formatErr  error
+	obs        adapter.Observation
+	format     error
+	skipped    int
 	recognized bool
 	seedEnded  bool
+
+	provider, model string // of the last request, for a message that names none
+	usageSeqs       map[int64]bool
+	steps           map[step]*anchor
+	calls           []call
+
+	line, data, message, source, replay, response, item, chunk, counters jscan.Object
 }
 
-// add stores one model call and, for a call that this session made, its context.
-func (r *result) add(ev model.UsageEvent, hdr header, seq *int64) {
-	r.events = append(r.events, ev)
-	if hdr.AgentPreset == "" || hdr.seeded(seq) {
-		return
-	}
-	r.contexts = append(r.contexts, model.TurnContext{
-		UsageDedupKey: ev.DedupKey,
-		Tool:          model.ToolDSH,
-		Dimension:     model.DimensionAgent,
-		Value:         hdr.AgentPreset,
-		SessionID:     ev.SessionID,
-		Project:       ev.Project,
-		Model:         ev.Model,
-		EventTime:     ev.EventTime,
-		SourcePath:    ev.SourcePath,
-	})
+// anchor is the assistant message of a step. With two of them the step does not
+// say which one paid, so its calls stay unattributed.
+type anchor struct {
+	count                      int
+	messageID, model, usageKey string
 }
 
-// endSeed handles the end of a fork's copied prefix: every record before it
-// belongs to the parent. The parent's file has the same message ids, but the
-// file that is read first gives the stored row its session, so the copies must
-// name the parent. Their context comes from the parent's own header. It also runs
-// at the end of a fork that has no marker.
-func (r *result) endSeed(hdr header, calls []pendingCall) {
-	r.seedEnded = true
-	r.contexts = nil
-	for i := range calls {
-		calls[i].inherited = true
-	}
-	if hdr.ParentSession == "" {
-		return
-	}
-	for i := range r.events {
-		r.events[i].SessionID = hdr.ParentSession
-	}
+// call waits for the end of the file, because its message can come after it.
+type call struct {
+	toolCallData
+	seq       int64
+	when      time.Time
+	inherited bool // copied from the parent of a fork
 }
 
-func (r *result) badFormat(reason string) {
-	r.formatErr = errors.Join(r.formatErr, fmt.Errorf("%w: %s", adapter.ErrSourceFormat, reason))
-}
-
-// step identifies one model call within a session.
-type step struct{ turn, step int64 }
-
-// stepAnchor is what a step's assistant message contributes to the calls made
-// in that step: the identity to key them on and, when the message carried
-// usage, the ledger row to attribute them to.
-type stepAnchor struct {
-	messageID string
-	usageKey  string
-	model     string
-	count     int // assistant/message records seen for this step
-}
-
-// pendingCall is a tool/call held until the whole transcript is read, so its
-// step's assistant message can be resolved regardless of record order.
-type pendingCall struct {
-	seq  int64
-	when time.Time
-	at   step
-	name string
-	id   string
-	// inherited marks a call that a fork copied from its parent (format 2 on).
-	inherited bool
-}
-
-// openTranscript opens the transcript read-only and returns a reader over its
-// logical JSONL lines, plus a closer for whatever it wrapped.
-//
-// A `.zstd` transcript is a concatenation of independent frames; the decoder
-// consumes them as one stream, which is exactly how the file is meant to be
-// read back. The decode is bounded by maxDecoded.
-func openTranscript(path string) (io.Reader, func(), error) {
-	f, err := os.Open(path) // read-only; never O_RDWR, never locked
-	if err != nil {
-		return nil, nil, err
-	}
-	if !strings.HasSuffix(path, ".zstd") {
-		return f, func() { _ = f.Close() }, nil
-	}
-	// Concurrency 1: a decoder that spawns goroutines per frame would make a
-	// per-cycle scan of many sessions unbounded in threads for no gain here.
-	z, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxWindow))
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	return &boundedReader{r: z, left: maxDecoded}, func() { z.Close(); _ = f.Close() }, nil
-}
-
-const (
-	// maxWindow is the largest zstd window that DSH itself can read. The window is
-	// allocated before any data is checked.
-	maxWindow = 128 << 20
-	// maxLine bounds the memory for one record. A longer line is skipped.
-	maxLine = 64 << 20
-)
-
-// errTooLarge is returned once a decompressed transcript passes maxDecoded.
-var errTooLarge = fmt.Errorf("decompressed transcript exceeds %d bytes", int64(maxDecoded))
-
-// boundedReader stops a decompressed stream at maxDecoded with an ERROR rather
-// than an EOF. An io.LimitReader would end the scan silently, which reads
-// exactly like a complete file and would advance the checkpoint over the
-// remainder — the one direction a checkpoint must never move.
-type boundedReader struct {
-	r    io.Reader
-	left int64
-}
-
-func (b *boundedReader) Read(p []byte) (int, error) {
-	if b.left <= 0 {
-		return 0, errTooLarge
-	}
-	if int64(len(p)) > b.left {
-		p = p[:b.left]
-	}
-	n, err := b.r.Read(p)
-	b.left -= int64(n)
-	return n, err
-}
-
-// readLine reads one line into line. It drops a line that is longer than maxLine
-// and reports it, so that the later records are still read.
-func readLine(br *bufio.Reader, line *bytes.Buffer) (tooLong bool, err error) {
-	line.Reset()
-	for {
-		part, err := br.ReadSlice('\n')
-		if tooLong = tooLong || line.Len()+len(part) > maxLine; tooLong {
-			line.Reset()
-		} else {
-			line.Write(part)
+// read reads the log and returns the error that ended it early.
+func (t *transcript) read(ctx context.Context, r io.Reader) error {
+	lines := tail.New(r, 0, maxLine)
+	defer lines.Close()
+	first, torn := true, false
+	for !torn && lines.Next(ctx) {
+		raw := lines.Raw
+		switch torn = len(raw) > 0 && lines.Torn(); {
+		case torn || len(raw) == 0 && !lines.Long:
+			continue
+		case first && !lines.Long && t.start(raw):
+			t.recognized = true
+		case first || lines.Long || !t.record(raw):
+			t.skipped++
 		}
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return tooLong, err
-		}
+		first = false
 	}
+	err := lines.Err()
+	if torn {
+		err = io.ErrUnexpectedEOF
+	}
+	if !first && !t.recognized && err == nil {
+		t.drift("no recognized session records")
+	}
+	if t.header.isSeeded && !t.seedEnded {
+		t.endSeed() // the marker precedes the first record of the child
+	}
+	t.addCalls()
+	return err
 }
 
-// readTranscript decodes one session log into usage events, activity and turn
-// context. Malformed lines are skipped and counted; a stream that ends early
-// keeps everything decoded so far and reports scanErr so the checkpoint is
-// withheld.
-func readTranscript(ctx context.Context, path string, mtime time.Time) (result, error) {
-	r, closeFn, err := openTranscript(path)
-	if err != nil {
-		return result{}, err
-	}
-	defer closeFn()
-
-	var (
-		res       result
-		hdr       header
-		anchors   = map[step]*stepAnchor{}
-		usageSeqs = map[int64]bool{}
-		calls     []pendingCall
-		curModel  string
-		curProv   string
-		// usage rows in log order, paired with the step they belong to so the
-		// anchors can be resolved after the whole file is read.
-		br   = bufio.NewReaderSize(r, 64*1024)
-		line bytes.Buffer
-	)
-
-	// header is the FIRST NON-EMPTY line, not physical line 0. A blank line
-	// ahead of it — one empty append frame, a re-encoded tail — would otherwise
-	// shift the header into the record path, where its type is unknown and it is
-	// discarded in silence: no session id, no cwd and no agentPreset for the
-	// whole transcript, with no skipped count and no error to show for it.
-	seenFirst := false
-
-	for {
-		if ctx.Err() != nil {
-			res.scanErr = ctx.Err()
-			break
-		}
-		tooLong, rerr := readLine(br, &line)
-		if tooLong {
-			res.skipped++
-			seenFirst = true
-		}
-		raw := line.Bytes()
-		if len(raw) == 0 && rerr != nil {
-			if !errors.Is(rerr, io.EOF) {
-				res.scanErr = rerr
-			}
-			break
-		}
-		trimmed := trimSpaceBytes(raw)
-		if errors.Is(rerr, io.EOF) && len(trimmed) > 0 && !json.Valid(trimmed) {
-			res.scanErr = io.ErrUnexpectedEOF
-			break
-		}
-		if len(trimmed) > 0 {
-			if !seenFirst {
-				seenFirst = true
-				// The first logical line is the header. It is decoded as a
-				// header and NOT as an envelope: it carries no seq and no data.
-				if err := json.Unmarshal(trimmed, &hdr); err != nil || hdr.Type != typeSession {
-					res.skipped++
-					hdr = header{}
-				} else {
-					res.recognized = true
-				}
-			} else if !decodeRecord(trimmed, mtime, hdr, path, &res, anchors, usageSeqs, &calls, &curModel, &curProv) {
-				res.skipped++
-			}
-		}
-		if rerr != nil {
-			if !errors.Is(rerr, io.EOF) {
-				// A torn tail frame is normal on a live session: keep what
-				// decoded and withhold the checkpoint so the rest is re-read.
-				res.scanErr = rerr
-			}
-			break
-		}
-	}
-	if seenFirst && !res.recognized && res.scanErr == nil {
-		res.badFormat("no recognized session records")
-	}
-
-	if hdr.IsSeeded && !res.seedEnded {
-		// DSH writes the marker before the first record of the child, so without
-		// it every record is a copy.
-		res.endSeed(hdr, calls)
-	}
-	res.activity = resolveCalls(calls, anchors, hdr, path)
-	return res, nil
-}
-
-// decodeRecord handles one non-header line. It returns false only when the line
-// could not be decoded at all, which is what the skipped counter reports; a
-// well-formed record of an uninteresting type is a success that emits nothing.
-func decodeRecord(raw []byte, mtime time.Time, hdr header, path string, res *result,
-	anchors map[step]*stepAnchor, usageSeqs map[int64]bool, calls *[]pendingCall, curModel, curProv *string) bool {
-
-	var env envelope
-	decodeErr := json.Unmarshal(raw, &env)
-	expectedUsage := env.SourceEventSeqs.containsAny(usageSeqs)
-	// Tool results also carry collapse provenance. A referenced usage chunk
-	// identifies an assistant message even if its type field was renamed.
-	collapsed := env.SourceEventSeqs != nil && (env.Type == typeAssistant || expectedUsage)
-	// Since format 2 the message embeds its stream and cites no chunks. The same
-	// fields are required there.
-	collapsed = collapsed || hdr.Version >= 2 && env.Type == typeAssistant
-	if decodeErr != nil {
-		if collapsed {
-			res.badAssistant(env, anchors, "malformed collapsed assistant record")
-		}
+// start reads the first line.
+func (t *transcript) start(raw []byte) bool {
+	o := &t.line
+	if !o.Parse(raw) {
 		return false
 	}
-	// The current writer attaches this collapse provenance to assistant/message.
-	// Legacy records without it retain their stable identity/time fallbacks.
-	if collapsed && (env.Type != typeAssistant || env.Seq == nil || *env.Seq < 0 || env.Time <= 0) {
-		res.badAssistant(env, anchors, "collapsed assistant record missing type, seq or time")
-		return true
+	h := header{
+		version: o.Int("version"), createdAt: o.Int("createdAt"), seedLength: o.Int("seedLength"), id: o.Str("id"),
+		cwd: o.Str("cwd"), agentPreset: o.Str("agentPreset"), parent: o.Str("parentSession"),
 	}
-	switch env.Type {
-	case "assistant/chunk":
-		// Only remember accounting-chunk identities. No content is decoded or
-		// emitted, and the completed message remains the only usage row.
-		var d struct {
-			Chunk struct {
-				Type  string      `json:"type"`
-				Usage *tokenUsage `json:"usage"`
-			} `json:"chunk"`
-		}
-		if env.Seq != nil && json.Unmarshal(env.Data, &d) == nil && d.Chunk.Type == "usage" && d.Chunk.Usage != nil {
-			usageSeqs[*env.Seq] = true
-		}
-		return true
-	case typeReqCtx:
-		res.recognized = true
-		var d requestCtxData
-		if json.Unmarshal(env.Data, &d) == nil {
-			if d.Model != "" {
-				*curModel = d.Model
-			}
-			if d.Provider != "" {
-				*curProv = d.Provider
-			}
-		}
-		return true
-
-	case typeToolCall:
-		res.recognized = true
-		var d toolCallData
-		if err := json.Unmarshal(env.Data, &d); err != nil {
-			return false
-		}
-		if d.Name == "" {
-			return true // a call with no name is not a name we can record
-		}
-		*calls = append(*calls, pendingCall{
-			seq:  derefSeq(env.Seq),
-			when: recordTime(env.Time, hdr, mtime),
-			at:   step{turn: d.Turn, step: d.Step},
-			name: d.Name,
-			id:   d.CallID,
-		})
-		return true
-
-	case typeAssistant:
-		res.recognized = true
-		var d assistantData
-		if err := json.Unmarshal(env.Data, &d); err != nil {
-			if collapsed {
-				res.badAssistant(env, anchors, "malformed collapsed assistant data")
-			}
-			return false
-		}
-		if collapsed {
-			if strings.TrimSpace(d.Message.ID) == "" {
-				res.badAssistant(env, anchors, "collapsed assistant message missing id")
-				return true
-			}
-			// The writer may omit usage for a no-accounting response, but not
-			// after it received an explicitly referenced accounting chunk.
-			if usage, _ := d.Stream.last(); usage != nil {
-				expectedUsage = true
-			}
-			if (expectedUsage && d.Usage == nil) || (d.Usage != nil && !d.Usage.reported()) {
-				res.badAssistant(env, anchors, "collapsed assistant message missing reported input/output usage")
-				return true
-			}
-		}
-		at := step{turn: d.Turn, step: d.Step}
-		a := anchors[at]
-		if a == nil {
-			a = &stepAnchor{}
-			anchors[at] = a
-		}
-		a.count++
-		if a.count == 1 {
-			a.messageID = d.Message.ID
-		}
-
-		mdl := d.Message.Source.Model
-		if mdl == "" {
-			mdl = *curModel
-		}
-		prov := d.Message.Source.Provider
-		if prov == "" {
-			prov = *curProv
-		}
-		if a.count == 1 {
-			a.model = mdl
-		}
-		if d.Usage == nil || d.Usage.allZero() {
-			// A step whose provider reported no accounting (or an empty stream)
-			// is a real step with no cost to record. It still anchors its calls.
-			return true
-		}
-
-		seq := derefSeq(env.Seq)
-		when := recordTime(env.Time, hdr, mtime)
-		ev := buildEvent(*d.Usage, d, hdr, mdl, prov, seq, when, path)
-		ev.Raw = auditPayload(env, d, seq)
-		res.add(ev, hdr, env.Seq)
-		if a.count == 1 {
-			a.usageKey = ev.DedupKey
-		} else {
-			// Two usage-bearing assistant messages for one step: the join stops
-			// being 1:1, so the step attributes nothing rather than half of it.
-			a.usageKey = ""
-		}
-		return true
-
-	case typeAttempt:
-		var d attemptData
-		if err := json.Unmarshal(env.Data, &d); err != nil {
-			res.badFormat("malformed assistant attempt data")
-			return false
-		}
-		usage, at := d.Stream.last()
-		if usage == nil {
-			return true // the provider reported nothing for this attempt
-		}
-		// The time is part of the key. Without it, attempts of two sessions could
-		// have the same key.
-		if !usage.reported() || at <= 0 {
-			res.badFormat("assistant attempt usage missing input, output or time")
-			return true
-		}
-		if usage.allZero() {
-			return true
-		}
-		ev := usageEvent(*usage, hdr, *curModel, *curProv, recordTime(env.Time, hdr, mtime), path)
-		// An attempt has no id. Its usage chunk keeps its time and counters in a
-		// fork and in a migrated file; the seq can change there.
-		ev.DedupKey = fmt.Sprintf("%s|attempt|%d|%d|%d|%d|%d|%d|%d", model.ToolDSH, at, d.Turn, d.Step,
-			ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.CacheCreationTokens)
-		ev.Raw = marshalAudit(auditRecord{Seq: derefSeq(env.Seq), Time: env.Time, Turn: d.Turn, Step: d.Step, Usage: auditUsage(*usage)})
-		res.add(ev, hdr, env.Seq)
-		return true
-
-	case typeSummary:
-		var d summaryData
-		if hdr.Version < 1 {
-			return true
-		}
-		if err := json.Unmarshal(env.Data, &d); err != nil {
-			res.badFormat("malformed compaction summary data")
-			return false
-		}
-		if d.Usage == nil {
-			return true // DSH omits usage when the provider reported none
-		}
-		// A key made from the session and seq would count the copy in a fork again.
-		if strings.TrimSpace(d.CompactionID) == "" || !d.Usage.reported() {
-			res.badFormat("compaction summary usage missing compactionId, input or output")
-			return true
-		}
-		if d.Usage.allZero() {
-			return true
-		}
-		ev := usageEvent(*d.Usage, hdr, d.Model, d.Provider, recordTime(env.Time, hdr, mtime), path)
-		ev.DedupKey = model.ToolDSH + "|compaction|" + d.CompactionID
-		ev.Raw = marshalAudit(auditRecord{Seq: derefSeq(env.Seq), Time: env.Time, Provider: d.Provider, Model: d.Model, Usage: auditUsage(*d.Usage)})
-		res.add(ev, hdr, env.Seq)
-		return true
-
-	case typeEndSeed:
-		var d struct {
-			Inherited bool `json:"inherited"`
-		}
-		// Formats 0 and 1 count the prefix in the header instead: seedLength.
-		if hdr.Version >= 2 && json.Unmarshal(env.Data, &d) == nil && d.Inherited {
-			res.endSeed(hdr, *calls)
-		}
-		return true
+	seeded := string(o.Get("isSeeded"))
+	h.isSeeded = seeded == "true"
+	if o.Str("type") != "session" || o.Bad != "" || !h.isSeeded && seeded != "" && seeded != "false" && seeded != "null" {
+		return false
 	}
-	// Every other record type — user/message, tool/result, request/header, the
-	// packed text-chunks / reasoning-chunks / tool-call-chunks rows — is ignored
-	// by name, undecoded.
+	t.header = h
 	return true
 }
 
-func (r *result) badAssistant(env envelope, anchors map[step]*stepAnchor, reason string) {
-	r.badFormat(reason)
-	// Rejecting one message must not make another message in its step an exact
-	// call join. Preserve a known message identity so accounting recovery cannot
-	// insert its calls again under different keys, but withhold usage attribution.
-	var d struct {
-		Turn    int64           `json:"turn"`
-		Step    int64           `json:"step"`
-		Message json.RawMessage `json:"message"`
+func (t *transcript) drift(reason string) {
+	t.format = errors.Join(t.format, fmt.Errorf("%w: %s", adapter.ErrSourceFormat, reason))
+}
+
+// ignored reports a record that cannot change the result, by its type alone. A
+// record that names a usage chunk is not ignored: it can be a message under a new
+// type name.
+func (t *transcript) ignored(raw []byte) bool {
+	rest, ok := bytes.CutPrefix(raw, []byte(`{"type":"`))
+	typ, _, whole := bytes.Cut(rest, []byte{'"'})
+	switch string(typ) {
+	case "assistant/message", "assistant/attempt", "compaction/summary", "tool/call", "request/context", "session/end-seed":
+		return false
 	}
-	if json.Unmarshal(env.Data, &d) == nil && d.Turn > 0 && d.Step > 0 {
-		at := step{turn: d.Turn, step: d.Step}
-		a := anchors[at]
-		if a == nil {
-			a = &stepAnchor{}
-			anchors[at] = a
+	return ok && whole && !bytes.Contains(raw, []byte(`"usage"`)) &&
+		(len(t.usageSeqs) == 0 || !bytes.Contains(raw, []byte("sourceEventSeqs")))
+}
+
+// record reads one line after the header. It returns false for a line that cannot
+// be decoded.
+func (t *transcript) record(raw []byte) bool {
+	if t.ignored(raw) {
+		return true
+	}
+	if !t.line.Parse(raw) {
+		return string(raw) == "null"
+	}
+	env := envelope{kind: t.line.Str("type"), seq: -1, time: t.line.Int("time"), data: t.line.Get("data")}
+	if present(t.line.Get("seq")) {
+		env.seq = t.line.Int("seq")
+	}
+	bad := t.line.Bad != ""
+	if chunks := t.line.Get("sourceEventSeqs"); chunks != nil {
+		bad = env.chunks.UnmarshalJSON(chunks) != nil || bad
+	}
+	isMessage := env.kind == "assistant/message"
+	// Such a message must be complete, or the format has changed.
+	expected := env.chunks.containsAny(t.usageSeqs)
+	strict := env.chunks != nil && (isMessage || expected) || isMessage && t.header.version >= 2
+	switch {
+	case bad:
+		if strict {
+			t.rejectMessage(env, "malformed collapsed assistant record")
 		}
-		a.count++
-		a.usageKey = ""
-		if a.count == 1 {
-			var message struct {
-				ID     string        `json:"id"`
-				Source messageSource `json:"source"`
-			}
-			if json.Unmarshal(d.Message, &message) == nil && strings.TrimSpace(message.ID) != "" {
-				a.messageID = message.ID
-				a.model = message.Source.Model
-			}
+		return false
+	case strict && (!isMessage || env.seq < 0 || env.time <= 0):
+		t.rejectMessage(env, "collapsed assistant record missing type, seq or time")
+		return true
+	}
+	t.fits() // a mark of the last record can be left
+	valid := t.data.Parse(env.data) || env.data.Null()
+	switch env.kind {
+	case "assistant/chunk":
+		if t.data.Obj("chunk", &t.chunk); env.seq >= 0 && t.chunk.Str("type") == "usage" && t.usage(&t.chunk).given && t.fits() {
+			t.usageSeqs[env.seq] = true
+		}
+	case "request/context":
+		t.recognized = true
+		if d := t.route(); t.fits() {
+			t.model, t.provider = cmp.Or(d.model, t.model), cmp.Or(d.provider, t.provider)
+		}
+	case "tool/call":
+		t.recognized = true
+		c := call{toolCallData{t.step(), t.data.Str("callId"), t.data.Str("name")}, env.seq, t.when(env.time), false}
+		if !valid || !t.fits() {
+			return false
+		}
+		if c.name != "" {
+			t.calls = append(t.calls, c)
+		}
+	case "session/end-seed":
+		if t.header.version >= 2 && string(t.data.Get("inherited")) == "true" {
+			t.endSeed()
+		}
+	case "assistant/message":
+		t.recognized = true
+		return t.answer(env, valid, strict, expected)
+	case "assistant/attempt":
+		return t.attempt(env, valid)
+	case "compaction/summary":
+		return t.header.version < 1 || t.summary(env, valid)
+	}
+	return true
+}
+
+func present(v jscan.Value) bool { return len(v) > 0 && !v.Null() }
+
+// fits reports whether every member of the last payload had its type. It clears
+// the marks, because an object that a record does not have keeps the old one.
+func (t *transcript) fits() bool {
+	ok := true
+	for _, o := range [...]*jscan.Object{&t.data, &t.message, &t.source, &t.replay, &t.response, &t.item, &t.chunk} {
+		ok = ok && o.Bad == ""
+		o.Bad = ""
+	}
+	return ok
+}
+
+func (t *transcript) step() step { return step{t.data.Int("turn"), t.data.Int("step")} }
+
+func (t *transcript) route() requestCtxData {
+	return requestCtxData{provider: t.data.Str("provider"), model: t.data.Str("model")}
+}
+
+func (t *transcript) usage(of *jscan.Object) (u tokenUsage) {
+	u.given = of.Obj("usage", &t.counters)
+	for i, key := range usageKeys {
+		if present(t.counters.Get(key)) {
+			u.has[i], u.n[i] = true, t.counters.Int(key)
 		}
 	}
+	if t.counters.Bad != "" {
+		of.Bad = "usage" // the next usage object clears the mark
+	}
+	return u
 }
 
-// buildEvent maps one completed assistant message onto a ledger row.
-func buildEvent(u tokenUsage, d assistantData, hdr header, mdl, prov string,
-	seq int64, when time.Time, path string) model.UsageEvent {
-
-	ev := usageEvent(u, hdr, mdl, prov, when, path)
-	ev.MessageID = d.Message.ID
-	ev.RequestID = d.Message.Source.response().ResponseID
-	ev.DedupKey = usageKey(d.Message.ID, hdr.ID, seq)
-	return ev
-}
-
-// usageEvent maps one DSH TokenUsage onto a ledger row without an identity.
-//
-// The components are already disjoint at the source, so they map one-to-one and
-// the total is their sum: input+output+cacheRead+cacheWrite is exactly the
-// harness's own arithmetic ("billed input = sum of the three", reasoning "not
-// added again").
-func usageEvent(u tokenUsage, hdr header, mdl, prov string, when time.Time, path string) model.UsageEvent {
-	in := deref(u.InputTokens)
-	out := deref(u.OutputTokens)
-	cr := deref(u.CacheReadTokens)
-	cw := deref(u.CacheWriteTok)
-	reason := deref(u.ReasoningTokens)
-	if reason > out {
-		reason = out // reasoning is a subdivision of output, never more than it
+// payload reads the data of a message or an attempt.
+func (t *transcript) payload() (d assistantData) {
+	d.step, d.usage = t.step(), t.usage(&t.data)
+	t.data.Obj("message", &t.message)
+	d.id, d.source = t.message.Str("id"), t.origin()
+	stream := t.data.Get("stream")
+	if present(stream) && stream[0] != '[' {
+		t.data.Bad = "stream"
 	}
-	return model.UsageEvent{
-		Tool:                model.ToolDSH,
-		Model:               mdl,
-		Provider:            prov,
-		SessionID:           hdr.ID,
-		Project:             hdr.CWD,
-		EventTime:           when,
-		InputTokens:         in,
-		OutputTokens:        out,
-		CacheCreationTokens: cw,
-		CacheReadTokens:     cr,
-		ReasoningTokens:     reason,
-		TotalTokens:         in + out + cr + cw,
-		SourcePath:          path,
-		Kind:                model.KindUsage,
-	}
-}
-
-// usageKey is the assistant message's own identity.
-//
-// The message id is a randomUUID minted per message, and it is preferred over
-// the session-scoped seq for a reason the seq cannot serve: a DSH session may
-// be FORKED, and a forked child's log opens with its parent's leading events
-// copied VERBATIM (SessionHeader.seedLength records how many). Keyed on the
-// message id, those copies collapse onto the originals; keyed on session+seq
-// they would be new rows, and the parent's history would be counted once per
-// fork taken from it.
-//
-// The fallback exists only for a record with no message id — which the harness
-// itself never writes, since createAssistantMessage always mints one — and is
-// scoped to the session so two sessions cannot collide on a bare seq. Such a
-// record duplicates across a fork; that is the narrower of the two failures and
-// it is confined to logs a foreign writer produced.
-func usageKey(messageID, sessionID string, seq int64) string {
-	if messageID != "" {
-		return model.ToolDSH + "|msg|" + messageID
-	}
-	return model.ToolDSH + "|" + sessionID + "|seq|" + strconv.FormatInt(seq, 10)
-}
-
-// resolveCalls turns the buffered tool/call records into activity, attributing
-// each to the usage row of its own (turn, step).
-//
-// A DSH step is "one model call plus the tool executions it requested", so this
-// join is the source's own structure rather than a proximity guess. CallsInTurn
-// is the number of calls sharing that step, and TurnSeq their 0-based order.
-// Both are what this pass observed: the store derives the cost divisor by
-// COUNTING the stored rows, so a step read while it was still being written
-// corrects itself on the next pass rather than freezing a low denominator.
-func resolveCalls(calls []pendingCall, anchors map[step]*stepAnchor, hdr header,
-	path string) []model.ActivityEvent {
-
-	if len(calls) == 0 {
-		return nil
-	}
-	total := map[step]int{}
-	for _, c := range calls {
-		total[c.at]++
-	}
-	seen := map[step]int{}
-
-	out := make([]model.ActivityEvent, 0, len(calls))
-	for _, c := range calls {
-		idx := seen[c.at]
-		seen[c.at]++
-
-		var (
-			usageKey  string
-			anchorID  string
-			turnModel string
-		)
-		if a := anchors[c.at]; a != nil && a.count == 1 {
-			// Exactly one assistant message for this step: the join is 1:1.
-			usageKey, anchorID, turnModel = a.usageKey, a.messageID, a.model
+	for item := range stream.Items() {
+		if !bytes.Contains(item, []byte(`"usage"`)) {
+			continue
 		}
-
-		session := hdr.ID
-		if c.inherited && hdr.ParentSession != "" {
-			session = hdr.ParentSession
+		if !t.item.Parse(item) {
+			t.data.Bad = "stream"
 		}
-		out = append(out, model.ActivityEvent{
-			Tool:          model.ToolDSH,
-			Kind:          model.ActivityTool,
-			Name:          c.name,
-			SessionID:     session,
-			Project:       hdr.CWD,
-			Model:         turnModel,
-			EventTime:     c.when,
-			UsageDedupKey: usageKey,
-			MessageID:     anchorID,
-			TurnSeq:       idx,
-			CallsInTurn:   total[c.at],
-			SourcePath:    path,
-			DedupKey:      activityKey(anchorID, session, c),
-		})
+		t.item.Obj("chunk", &t.chunk)
+		u, at := t.usage(&t.chunk), t.item.Int("time")
+		if t.chunk.Str("type") == "usage" {
+			d.stream, d.streamAt = u, at
+			d.stream.given = true // without counters it is empty, not absent
+		}
+		if t.item.Bad+t.chunk.Bad != "" {
+			t.data.Bad = "stream"
+		}
 	}
-	return out
+	return d
 }
 
-// activityKey binds a call to the assistant message that issued it, so a forked
-// session's replayed calls collapse onto the originals exactly as their usage
-// rows do. A provider call id is unique within its request but not across
-// sessions or providers, which is why it is never the whole key.
-//
-// Without a resolvable anchor the key falls back to the session and the call
-// record's own seq — stable across polls (the log is append-only and seqs are
-// contiguous and immutable) but session-scoped, so such a call duplicates
-// across a fork. It carries no cost attribution either way.
-func activityKey(anchorID, sessionID string, c pendingCall) string {
-	if anchorID != "" {
-		id := c.id
-		if id == "" {
-			id = "#" + strconv.FormatInt(c.seq, 10)
-		}
-		return model.ToolDSH + "|call|" + anchorID + "|" + id
+// origin reads who answered: the route, and what the provider said.
+func (t *transcript) origin() messageSource {
+	t.message.Obj("source", &t.source)
+	t.source.Obj("replayState", &t.replay)
+	t.replay.Obj("response", &t.response) // one level deeper since 0.1.0-rc.7
+	s := messageSource{t.source.Str("provider"), t.source.Str("model"), t.response.Str("responseModel"), t.response.Str("responseId")}
+	if older := (messageSource{s.provider, s.model, t.replay.Str("responseModel"), t.replay.Str("responseId")}); s.responseModel+s.responseID == "" {
+		return older
 	}
-	return model.ToolDSH + "|call|" + sessionID + "|seq|" + strconv.FormatInt(c.seq, 10)
+	return s
 }
 
-// auditPayload builds the stored audit payload from the decoded record. Values
-// are copied out of the typed decode, never sliced out of the original bytes.
-// Best-effort: an un-marshalable payload yields an empty raw rather than
-// failing the parse.
-func auditPayload(env envelope, d assistantData, seq int64) string {
-	response := d.Message.Source.response()
-	return marshalAudit(auditRecord{
-		Seq:             seq,
-		Time:            env.Time,
-		Turn:            d.Turn,
-		Step:            d.Step,
-		MessageID:       d.Message.ID,
-		Provider:        d.Message.Source.Provider,
-		Model:           d.Message.Source.Model,
-		ResponseModel:   response.ResponseModel,
-		ResponseID:      response.ResponseID,
-		Usage:           auditUsage(*d.Usage),
-		SourceEventSeqs: env.SourceEventSeqs,
+func (t *transcript) answer(env envelope, valid, strict, expected bool) bool {
+	d := t.payload()
+	switch {
+	case !t.fits() || !valid:
+		if strict {
+			t.rejectMessage(env, "malformed collapsed assistant data")
+		}
+		return false
+	case strict && strings.TrimSpace(d.id) == "":
+		t.rejectMessage(env, "collapsed assistant message missing id")
+		return true
+	case strict && (!d.usage.given && (expected || d.stream.given) || d.usage.given && !d.usage.reported()):
+		// A provider can report no usage, but not after a usage chunk.
+		t.rejectMessage(env, "collapsed assistant message missing reported input/output usage")
+		return true
+	}
+	mdl := cmp.Or(d.source.model, t.model)
+	a := t.anchor(d.step, d.id, mdl)
+	if d.usage.counts() == [5]int64{} {
+		return true
+	}
+	// The id is the same in the copies of a fork. A record of another writer can
+	// have none.
+	a.usageKey = model.ToolDSH + "|msg|" + d.id
+	if d.id == "" {
+		a.usageKey = model.ToolDSH + "|" + t.header.id + "|seq|" + strconv.FormatInt(env.seq, 10)
+	}
+	t.add(env, a.usageKey, mdl, cmp.Or(d.source.provider, t.provider), auditRecord{d.step, d.id, d.source, d.usage})
+	return true
+}
+
+// attempt counts a failed call. It has no id, but its usage chunk keeps its time
+// and counts in a fork and in a new format, so these are the key.
+func (t *transcript) attempt(env envelope, valid bool) bool {
+	d := t.payload()
+	n := d.stream.counts()
+	switch {
+	case !t.fits() || !valid:
+		t.drift("malformed assistant attempt data")
+		return false
+	case d.stream.given && (!d.stream.reported() || d.streamAt <= 0):
+		t.drift("assistant attempt usage missing input, output or time")
+	case n != [5]int64{}:
+		key := fmt.Sprintf("%s|attempt|%d|%d|%d|%d|%d|%d|%d", model.ToolDSH, d.streamAt, d.turn, d.step.step, n[0], n[1], n[2], n[3])
+		t.add(env, key, t.model, t.provider, auditRecord{step: d.step, usage: d.stream})
+	}
+	return true
+}
+
+// summary counts the call that wrote the summary of a compaction. Format 0 did not
+// report all of them.
+func (t *transcript) summary(env envelope, valid bool) bool {
+	d := t.route()
+	d.id, d.usage = t.data.Str("compactionId"), t.usage(&t.data)
+	switch {
+	case !t.fits() || !valid:
+		t.drift("malformed compaction summary data")
+		return false
+	case d.usage.given && (strings.TrimSpace(d.id) == "" || !d.usage.reported()):
+		t.drift("compaction summary usage missing compactionId, input or output")
+	case d.usage.counts() != [5]int64{}:
+		t.add(env, model.ToolDSH+"|compaction|"+d.id, d.model, d.provider,
+			auditRecord{source: messageSource{provider: d.provider, model: d.model}, usage: d.usage})
+	}
+	return true
+}
+
+// anchor counts a message for its step.
+func (t *transcript) anchor(at step, messageID, mdl string) *anchor {
+	a := t.steps[at]
+	if a == nil {
+		a = &anchor{messageID: messageID, model: mdl}
+		t.steps[at] = a
+	}
+	a.count++
+	return a
+}
+
+// rejectMessage reports a message of an unknown format. It still counts for its
+// step: the calls must not go to another message, and they must keep their keys
+// when the message can be read later.
+func (t *transcript) rejectMessage(env envelope, reason string) {
+	t.drift(reason)
+	valid := t.data.Parse(env.data)
+	at := t.step()
+	if !valid || t.data.Bad != "" || at.turn <= 0 || at.step <= 0 {
+		return
+	}
+	t.data.Obj("message", &t.message)
+	id, mdl := t.message.Str("id"), t.origin().model
+	if !t.fits() || strings.TrimSpace(id) == "" {
+		id, mdl = "", ""
+	}
+	t.anchor(at, id, mdl)
+}
+
+// add stores one model call, and the agent that made it. A record that a fork
+// copied has the agent of the parent, which only the log of the parent knows.
+func (t *transcript) add(env envelope, key, mdl, provider string, a auditRecord) {
+	n := a.usage.counts()
+	ev := model.UsageEvent{
+		Tool: model.ToolDSH, Model: mdl, Provider: provider, SessionID: t.header.id, Project: t.header.cwd,
+		EventTime: t.when(env.time), InputTokens: n[0], OutputTokens: n[1], CacheReadTokens: n[2], CacheCreationTokens: n[3],
+		ReasoningTokens: min(n[4], n[1]), TotalTokens: n[0] + n[1] + n[2] + n[3], MessageID: a.id,
+		RequestID: a.source.responseID, SourcePath: t.path, DedupKey: key, Kind: model.KindUsage, Raw: a.text(env),
+	}
+	t.obs.Events = append(t.obs.Events, ev)
+	if t.header.agentPreset == "" || t.header.seedLength > 0 && env.seq < t.header.seedLength {
+		return
+	}
+	t.obs.TurnContexts = append(t.obs.TurnContexts, model.TurnContext{
+		UsageDedupKey: key, Tool: model.ToolDSH, Dimension: model.DimensionAgent, Value: t.header.agentPreset,
+		SessionID: ev.SessionID, Project: ev.Project, Model: mdl, EventTime: ev.EventTime, SourcePath: t.path,
 	})
 }
 
-func marshalAudit(a auditRecord) string {
-	b, err := json.Marshal(a)
-	if err != nil {
-		return ""
+// endSeed ends the copied part of a fork. All records before it are those of the
+// parent, and must name it: the log that is read first gives a row its session.
+func (t *transcript) endSeed() {
+	t.seedEnded, t.obs.TurnContexts = true, nil
+	for i := range t.calls {
+		t.calls[i].inherited = true
 	}
-	return string(b)
+	for i := range t.obs.Events {
+		t.obs.Events[i].SessionID = cmp.Or(t.header.parent, t.obs.Events[i].SessionID)
+	}
 }
 
-// recordTime converts a record's epoch-millisecond stamp to UTC, falling back
-// to the session's creation stamp and then the file mtime.
-func recordTime(ms int64, hdr header, mtime time.Time) time.Time {
-	if ms > 0 {
+// addCalls joins each call to the message of its step.
+func (t *transcript) addCalls() {
+	total, seen := map[step]int{}, map[step]int{}
+	for _, c := range t.calls {
+		total[c.step]++
+	}
+	for _, c := range t.calls {
+		a := t.steps[c.step]
+		if a == nil || a.count != 1 {
+			a = &anchor{}
+		}
+		session, seq := t.header.id, strconv.FormatInt(c.seq, 10)
+		if c.inherited {
+			session = cmp.Or(t.header.parent, session)
+		}
+		// The id of a call is unique only within its message.
+		key := model.ToolDSH + "|call|" + a.messageID + "|" + cmp.Or(c.id, "#"+seq)
+		if a.messageID == "" {
+			key = model.ToolDSH + "|call|" + session + "|seq|" + seq
+		}
+		t.obs.Activity = append(t.obs.Activity, model.ActivityEvent{
+			Tool: model.ToolDSH, Kind: model.ActivityTool, Name: c.name, SessionID: session, Project: t.header.cwd,
+			Model: a.model, EventTime: c.when, UsageDedupKey: a.usageKey, MessageID: a.messageID, TurnSeq: seen[c.step],
+			CallsInTurn: total[c.step], SourcePath: t.path, DedupKey: key,
+		})
+		seen[c.step]++
+	}
+}
+
+// when falls back to the start of the session, then to the time of the file.
+func (t *transcript) when(ms int64) time.Time {
+	if ms = cmp.Or(max(ms, 0), max(t.header.createdAt, 0)); ms > 0 {
 		return time.UnixMilli(ms).UTC()
 	}
-	if hdr.CreatedAt > 0 {
-		return time.UnixMilli(hdr.CreatedAt).UTC()
-	}
-	return mtime
-}
-
-func derefSeq(p *int64) int64 {
-	if p == nil {
-		return -1
-	}
-	return *p
-}
-
-func deref(p *int64) int64 {
-	if p == nil {
-		return 0
-	}
-	return adapter.NonNeg(*p)
-}
-
-// trimSpaceBytes trims ASCII whitespace without allocating.
-func trimSpaceBytes(b []byte) []byte {
-	i, j := 0, len(b)
-	for i < j && isSpace(b[i]) {
-		i++
-	}
-	for j > i && isSpace(b[j-1]) {
-		j--
-	}
-	return b[i:j]
-}
-
-func isSpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+	return t.mtime
 }

@@ -1,575 +1,180 @@
-// Package reasonix implements an EVENT-LEVEL adapter for Reasonix
-// (esengine/DeepSeek-Reasonix, MIT).
-//
-// SURFACE. Reasonix ships a purpose-built usage ledger and this adapter reads
-// that and nothing else:
-//
-//	${REASONIX_STATE_HOME:-${REASONIX_HOME:-~/.reasonix}}/stats/YYYY-MM-DD.jsonl
-//
-// Reasonix 2.x can also move its state with [storage] state in config.toml. Both
-// directories are read then, because 1.x ignores that key and shares the home.
-//
-// One append-only JSONL file per writer-local day, one record per completed
-// request. The session transcripts under <root>/projects/**/sessions/ are
-// deliberately NOT read: they carry prompts, reasoning and tool arguments, and
-// they lack the exact counters these records carry. Reasonix's own registry
-// entry says the same thing in the other direction — the transcript overlaps
-// these records and is excluded.
-//
-// CRITICAL: strictly observational. Files are opened O_RDONLY, never written,
-// never locked, never rotated. Reasonix guards its own appends with
-// <root>/stats/.append.lock; this adapter never touches it.
-//
-// # Records are EVENTS, not cumulative counters
-//
-// This is the bug class that eats OTEL-shaped and session-state surfaces, so it
-// is settled by evidence rather than by shape. Two proofs, both from this
-// machine:
-//
-//  1. Reasonix indexes its own stats files into a SQLite catalog whose record
-//     table is keyed PRIMARY KEY(file_path, byte_offset) with columns
-//     source/model_ref/provider/prompt/completion/reasoning/cache_hit/
-//     cache_miss/total/requests/turns, and whose day rollup is built by SUMMING
-//     those columns. A cumulative re-export summed that way would be nonsense,
-//     so the vendor's own reader treats every line as a delta.
-//  2. Two consecutive live records on this machine read prompt=6207 then
-//     prompt=5718. A running total does not go down.
-//
-// So the collector adds these up; it never diffs them and never takes a max.
-//
-// # Identity is the LINE's CONTENT; the byte offset is only a gate
-//
-// The dedup key is a hash of the record's own bytes. It carries no path and no
-// read position, so a re-read from zero — a lost checkpoint, a moved
-// REASONIX_HOME, a symlinked root re-pointed — re-derives exactly the same keys
-// and collapses in the store. A key minted from a byte offset would recount
-// every line after any rewrite, and a position is not an identity.
-//
-// Collision safety comes from the record itself: `ts` is RFC3339 with
-// NANOSECOND precision and sits beside the full counter tuple, so two distinct
-// requests cannot produce identical bytes. The only line that can collide with
-// an already-stored line is a genuine duplicate write, which is exactly what
-// deduplication is for. The trade is deliberate and in the conservative
-// direction the ledger always takes: this can only ever UNDER-count, and an
-// append-only ledger can never take an over-count back.
-//
-// The byte offset survives as the incremental CHECKPOINT, where being wrong
-// costs a re-read rather than a fact. Offsets are safe on THIS surface — daily
-// files are append-only and every record is newline-terminated (the writer
-// guards record boundaries) — unlike the re-read-in-full transcript surfaces,
-// where a poll re-walks the whole tree and a position-derived key would recount
-// on every pass. The checkpoint is trusted only on pure growth; a shrink or a
-// same-size rewrite re-reads from zero.
-//
-// Growth alone does not prove that. After a move of the state directory, 1.x can
-// start a new daily file at the old path, and that file can be larger than the
-// one that was read. The checkpoint therefore holds a hash of the consumed
-// bytes near the start and the offset. If it differs, the file is read from zero.
-//
-// # Cost: the captured rows are unpriced
-//
-// The captured Ollama rows carry cost_complete=false and
-// incomplete_reason="no_price", with no amount. This adapter stamps no cost:
-// CostMicroUSD remains nil, and the pricing ladder can value the counters.
-// The exact v1.25.3 writer can also emit optional quoted cost amounts and
-// currencies. They are not mapped here; unknown currencies must never be
-// interpreted as USD. See testdata/live-1.25.3.provenance.md for the versioned
-// writer evidence and the captured surface's limits.
-//
-// # Names and counters ONLY
-//
-// The record shape is content-free by construction — no prompt, no result, no
-// tool input, no cwd, not even a session id — and the decode is an ALLOW-LIST
-// of the eighteen fields below, so a content field added upstream contributes
-// nothing until this package is taught about it on purpose. Every string field
-// read here is an enum or an identifier: a model ref, a surface name ("cli"),
-// a status ("unavailable"), a reason ("no_price"). privacy.no_raw is satisfied
-// by construction, not by a switch.
+// Package reasonix reads daily Reasonix usage ledgers.
 package reasonix
 
 import (
 	"bufio"
-	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/find"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/jscan"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/tail"
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
-// StateHomeEnv and HomeEnv name the environment variables that move the
-// Reasonix state root, and with it every stats file this adapter reads.
-// StateHomeEnv is checked FIRST; HomeEnv is the fallback; ~/.reasonix is the
-// default. They are exported because a caller that copies this process's
-// discovery into another one — the systemd units internal/service writes — has
-// to know that the environment, not the defaults, decided what gets collected.
 const (
+	// StateHomeEnv overrides the state directory.
 	StateHomeEnv = "REASONIX_STATE_HOME"
-	HomeEnv      = "REASONIX_HOME"
+	// HomeEnv overrides the Reasonix home.
+	HomeEnv = "REASONIX_HOME"
 )
 
-// statsDirName is the ledger directory under the state root.
-const statsDirName = "stats"
-
-// defaultHomeDir is the state root when neither environment variable names one.
-const defaultHomeDir = ".reasonix"
-
-// maxExpandDepth bounds ${VAR:-${VAR:-...}} recursion. A cyclic or absurdly
-// nested value stops expanding rather than spinning; what is left is treated as
-// a literal path, which then simply fails to exist.
-const maxExpandDepth = 8
-
-// envValue reads one environment variable whose NAME is not known until a
-// user-authored ${VAR:-default} reference has been parsed out of one of the two
-// variables above. It is deliberately the ONLY indirect lookup here, and the two
-// variables that actually move discovery are read by constant in stateRoot so
-// internal/cmd's discoveryEnv guard can see them and fail until they are
-// registered.
-//
-// It is a package variable holding os.LookupEnv rather than a direct call
-// because that guard requires every os.Getenv/os.LookupEnv argument in an
-// adapter to be a package constant it can check against the install-suppression
-// list, and a name that comes out of the user's own value can never be one. The
-// guard's purpose is still served: what suppresses the automatic install is
-// REASONIX_STATE_HOME or REASONIX_HOME being SET, and a variable those two
-// merely point AT cannot move discovery unless one of them is set first.
-var envValue = os.LookupEnv
-
-// Adapter reads Reasonix daily usage ledgers. Read-only.
+// Adapter reads Reasonix usage.
 type Adapter struct{}
 
 // New returns a Reasonix adapter.
 func New() adapter.Adapter { return Adapter{} }
 
-// ID returns the stable tool identifier.
+// ID returns the tool identifier.
 func (Adapter) ID() string { return model.ToolReasonix }
 
-// DisplayName returns the human-friendly name.
+// DisplayName returns the tool name.
 func (Adapter) DisplayName() string { return "Reasonix" }
 
-// Capabilities declares what this project can say about Reasonix.
-//
-// Cost is COMPUTED: nothing here calls SetCost, so a row is valued from the
-// public rate card or left unpriced. There is NO activity at all — this adapter
-// references model.ActivityEvent nowhere.
-func (Adapter) Capabilities() model.ToolCapability {
-	return model.ToolCapability{
-		Tool:      model.ToolReasonix,
-		Cost:      model.CostComputed,
-		Activity:  model.ActivityNone,
-		Reasoning: model.ReasoningReportFor(model.ToolReasonix),
-		Tier:      model.TierLive,
-	}
+// Capabilities describes the available usage data.
+func (a Adapter) Capabilities() model.ToolCapability {
+	return model.ToolCapability{Tool: a.ID(), Cost: model.CostComputed, Activity: model.ActivityNone,
+		Reasoning: model.ReasoningReportFor(a.ID()), Tier: model.TierLive}
 }
 
-// StatsDir resolves the stats directory for one discovery config, applying the
-// full three-step root resolution. Exported for the CLI's `sources`/`doctor`
-// surfaces, which report where an adapter is looking without collecting. It does
-// not follow [storage] state in config.toml; Discover reads that directory too.
-func StatsDir(cfg adapter.DiscoverConfig) string {
-	root := stateRoot(cfg)
-	if root == "" {
-		return ""
-	}
-	return filepath.Join(root, statsDirName)
-}
-
-// stateRoot resolves the Reasonix state root, in the vendor's own order:
-//
-//	explicit override > REASONIX_STATE_HOME > REASONIX_HOME > <home>/.reasonix
-//
-// Every candidate then goes through the same THREE steps, which is the part
-// that is easy to get wrong: ${VAR:-default} expansion, then tilde expansion,
-// then resolution of a still-relative path against the working directory. An
-// adapter that skips a step reads a different directory than the harness wrote
-// to and reports zero usage while looking healthy.
-func stateRoot(cfg adapter.DiscoverConfig) string {
-	if cfg.Overrides != nil {
-		if v := strings.TrimSpace(cfg.Overrides[model.ToolReasonix]); v != "" {
-			return resolveRoot(v, cfg.Home)
-		}
-	}
-	// Read by constant, not through envValue: these two are what suppress the
-	// automatic supervision install, and internal/cmd's discoveryEnv guard finds
-	// them by parsing exactly this call shape.
-	//
-	// A variable set to whitespace is unset: trimming to empty falls through to
-	// the next rung rather than resolving "" against the working directory,
-	// which would collect from the repository the CLI happens to be run in.
-	if v, ok := os.LookupEnv(StateHomeEnv); ok {
-		if v = strings.TrimSpace(v); v != "" {
-			return resolveRoot(v, cfg.Home)
-		}
-	}
-	if v, ok := os.LookupEnv(HomeEnv); ok {
-		if v = strings.TrimSpace(v); v != "" {
-			return resolveRoot(v, cfg.Home)
-		}
-	}
-	if cfg.Home == "" {
-		return ""
-	}
-	return filepath.Join(cfg.Home, defaultHomeDir)
-}
-
-// resolveRoot runs the three steps in order on one candidate value.
-func resolveRoot(v, home string) string {
-	v = strings.TrimSpace(expandVars(v, 0))
-	if v == "" {
-		return ""
-	}
-	v = expandTilde(v, home)
-	if !filepath.IsAbs(v) {
-		if abs, err := filepath.Abs(v); err == nil {
-			v = abs
-		}
-	}
-	return filepath.Clean(v)
-}
-
-// expandVars performs shell-style ${VAR}, ${VAR:-default} and $VAR expansion.
-//
-// It is written out rather than delegated to os.ExpandEnv because os.ExpandEnv
-// does not implement the ":-" default form, and dropping to the bare ${VAR}
-// behaviour would expand `${XDG_STATE_HOME:-~/.local/state}/reasonix` to the
-// empty string on a machine that sets no XDG_STATE_HOME — silently collecting
-// from "/reasonix".
-func expandVars(s string, depth int) string {
-	if depth > maxExpandDepth || !strings.ContainsRune(s, '$') {
-		return s
-	}
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		c := s[i]
-		if c != '$' || i+1 >= len(s) {
-			b.WriteByte(c)
-			i++
-			continue
-		}
-		if s[i+1] == '{' {
-			end, ok := matchBrace(s, i+1)
-			if !ok {
-				// Unbalanced "${": literal, not an expansion. Anything else
-				// would silently swallow the rest of the path.
-				b.WriteByte(c)
-				i++
-				continue
-			}
-			b.WriteString(expandBraced(s[i+2:end], depth))
-			i = end + 1
-			continue
-		}
-		name, n := scanName(s[i+1:])
-		if n == 0 {
-			b.WriteByte(c)
-			i++
-			continue
-		}
-		v, _ := envValue(name)
-		b.WriteString(v)
-		i += 1 + n
-	}
-	return b.String()
-}
-
-// expandBraced resolves the inside of one ${...} reference.
-func expandBraced(inner string, depth int) string {
-	name, def, hasDefault := strings.Cut(inner, ":-")
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return ""
-	}
-	if v, ok := envValue(name); ok && v != "" {
-		return v
-	}
-	if hasDefault {
-		// The default may itself be a reference, and on this surface commonly
-		// is: the documented shape is a chain of them.
-		return expandVars(def, depth+1)
-	}
-	return ""
-}
-
-// matchBrace returns the index of the '}' closing the '{' at open, counting
-// nested braces so ${A:-${B:-x}} resolves as one reference rather than two.
-func matchBrace(s string, open int) (int, bool) {
-	depth := 0
-	for i := open; i < len(s); i++ {
-		switch s[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i, true
-			}
-		}
-	}
-	return 0, false
-}
-
-// scanName reads a bare $NAME identifier from the head of s.
-func scanName(s string) (string, int) {
-	i := 0
-	for ; i < len(s); i++ {
-		c := s[i]
-		alpha := c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		if alpha || (i > 0 && c >= '0' && c <= '9') {
-			continue
-		}
-		break
-	}
-	return s[:i], i
-}
-
-// expandTilde replaces a LEADING ~ or ~/ with the discovery home. A "~user"
-// form is left alone: resolving another account's home is not this adapter's
-// business, and guessing would point collection at a directory the user never
-// named.
-func expandTilde(v, home string) string {
-	if home == "" || !strings.HasPrefix(v, "~") {
-		return v
-	}
-	switch {
-	case v == "~":
-		return home
-	case strings.HasPrefix(v, "~/"):
-		return filepath.Join(home, v[2:])
-	}
-	return v
-}
-
-// Discover lists the daily ledger files under the resolved stats directory. A
-// missing root is not an error: Reasonix simply is not installed here.
-//
-// The root is NOT symlink-resolved, and does not need to be: dedup keys are
-// hashes of a record's own bytes, so a re-pointed root cannot mint a new
-// identity for a line already stored.
+// Discover lists daily ledgers at both the original and configured locations.
 func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
-	dirs := []string{StatsDir(cfg)}
-	if moved := configuredStatsDir(cfg); moved != dirs[0] {
-		dirs = append(dirs, moved)
-	}
-	var srcs []adapter.Source
+	sources := find.Sources{Tool: a.ID(), Class: model.EventLevel}
 	var errs error
-	for _, dir := range dirs {
-		if dir == "" || !adapter.IsDir(dir) {
+	primary, moved := StatsDir(cfg), configuredStatsDir(cfg)
+	if moved == primary {
+		moved = ""
+	}
+	for _, dir := range []string{primary, moved} {
+		if !adapter.IsDir(dir) {
 			continue
 		}
-		entries, err := os.ReadDir(dir) // sorted by name: stable source order
-		if err != nil {
-			errs = errors.Join(errs, fmt.Errorf("reasonix: read %s: %w", dir, err))
-			continue
-		}
+		entries, err := os.ReadDir(dir)
+		errs = errors.Join(errs, err)
 		for _, d := range entries {
 			if ctx.Err() != nil {
-				return srcs, ctx.Err()
-			}
-			if !strings.HasSuffix(d.Name(), ".jsonl") {
-				continue
+				return sources.List, ctx.Err()
 			}
 			path := filepath.Join(dir, d.Name())
-			if !adapter.WalkEntryIsFile(d, path) {
-				continue
+			if strings.HasSuffix(d.Name(), ".jsonl") && adapter.WalkEntryIsFile(d, path) {
+				sources.Add(path, "Reasonix usage: "+path, map[string]string{"root": dir, "day": adapter.FileStem(path)})
 			}
-			srcs = append(srcs, adapter.Source{
-				Tool:  model.ToolReasonix,
-				Class: model.EventLevel,
-				Path:  path,
-				Label: "Reasonix usage: " + path,
-				Meta:  map[string]string{"root": dir, "day": adapter.FileStem(path)},
-			})
 		}
 	}
-	return srcs, errs
+	return sources.List, errs
 }
 
-// Collect reads one daily ledger in full.
+// Collect reads the full source.
 func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Observation, error) {
 	return a.CollectIncremental(ctx, src, nil)
 }
 
-// CollectIncremental tail-reads what is new since cp: an unchanged size+mtime
-// opens nothing; pure growth seeks to the stored offset; a shrink or a
-// same-size rewrite re-reads from zero, which is free of consequence because
-// the keys are content hashes and re-derive identically.
+// CollectIncremental resumes a ledger only if the consumed prefix still matches.
 func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
-	f, err := os.Open(src.Path) // read-only
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("reasonix: open %s: %w", src.Path, err)
+	if cp != nil && cp.State != "" && tail.UnchangedPath(cp, src.Path) {
+		return adapter.Observation{}, nil
 	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("reasonix: stat %s: %w", src.Path, err)
-	}
-	return a.collectReader(ctx, src, cp, f, fi)
+	return tail.Open(a.ID(), src.Path, func(f io.ReadSeeker, fi os.FileInfo) (adapter.Observation, error) {
+		return a.collectReader(ctx, src, cp, f, fi)
+	})
 }
 
-func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint, f io.ReadSeeker, fi os.FileInfo) (adapter.Observation, error) {
-	size, mtimeNS := fi.Size(), fi.ModTime().UnixNano()
-
+func (a Adapter) collectReader(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint, f io.ReadSeeker, fi os.FileInfo) (obs adapter.Observation, err error) {
 	var start int64
-	if cp != nil {
-		// An older adapter stored no State. It could have skipped records of a
-		// replaced file, so its checkpoint gives one full read.
-		if cp.Size == size && cp.MTimeNS == mtimeNS && cp.State != "" {
-			return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
+	if tail.Grown(cp, fi) && cp.Offset > 0 && cp.State != "" {
+		state, err := consumedState(f, cp.Offset)
+		if err != nil {
+			return obs, err
 		}
-		if size > cp.Size && cp.Offset > 0 && cp.Offset <= size && cp.State != "" {
-			state, err := consumedState(f, cp.Offset)
-			if err != nil {
-				return adapter.Observation{}, fmt.Errorf("reasonix: read %s: %w", src.Path, err)
-			}
-			if state == cp.State {
-				start = cp.Offset
-			}
+		if state == cp.State {
+			start = cp.Offset
 		}
-		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return adapter.Observation{}, fmt.Errorf("reasonix: seek %s: %w", src.Path, err)
+		if _, err = f.Seek(start, io.SeekStart); err != nil {
+			return obs, err
 		}
 	}
-
-	// A record with no parseable ts falls back to the file's mtime. That cannot
-	// cause a recount: the dedup key is the line's content, which the mtime is
-	// not part of. Every live record carries a nanosecond ts, so this is a
-	// tolerance rather than a path.
+	lines := tail.New(f, start, math.MaxInt)
+	defer lines.Close()
+	var schemaErr error
+	var obj jscan.Object
 	mtime := fi.ModTime().UTC()
-
-	var (
-		events    []model.UsageEvent
-		schemaErr error
-		skipped   int
-		consumed  = start
-		r         = bufio.NewReaderSize(f, 64*1024)
-	)
-	for {
-		if ctx.Err() != nil {
-			return adapter.Observation{Events: events}, ctx.Err()
-		}
-		raw, rerr := r.ReadBytes('\n')
-		terminated := rerr == nil
-		if rerr != nil && rerr != io.EOF {
-			return adapter.Observation{Events: events}, fmt.Errorf("reasonix: read %s: %w", src.Path, rerr)
-		}
-		// A blank line is padding, not corruption; a decoded line that carries
-		// no tokens is bookkeeping, not corruption either. Only a line that
-		// fails to decode counts against the tally, so a healthy file never
-		// reports an error every cycle.
-		if line := trimLine(raw); len(line) > 0 {
-			ev, ok, derr := parseRecord(line, mtime, src.Path)
-			switch {
-			case derr != nil:
-				skipped++
-				if errors.Is(derr, adapter.ErrSourceFormat) {
-					schemaErr = derr
-				}
-			case ok:
-				events = append(events, ev)
-			}
-		}
-		if terminated {
-			consumed += int64(len(raw))
+	skipped := 0
+	for lines.Next(ctx) {
+		if len(lines.Raw) == 0 {
 			continue
 		}
-		// A complete-but-unterminated final line is emitted, but the offset
-		// stays BEFORE it. If it was a write in progress the next cycle re-reads
-		// the whole line and the identical key collapses; a genuinely truncated
-		// JSON object does not parse and contributes nothing either way.
-		break
+		ev, ok, bad := parseRecordObj(&obj, lines.Raw, mtime, src.Path)
+		if ok {
+			obs.Events = append(obs.Events, ev)
+		} else if bad != nil {
+			skipped++
+			if errors.Is(bad, adapter.ErrSourceFormat) {
+				schemaErr = bad
+			}
+		}
 	}
-
-	if err := ctx.Err(); err != nil {
-		return adapter.Observation{Events: events}, err
+	if err := errors.Join(lines.Err(), ctx.Err(), schemaErr); err != nil {
+		return obs, fmt.Errorf("reasonix: %s: %w", src.Path, err)
 	}
-	state, err := consumedState(f, consumed)
+	state, err := consumedState(f, lines.End())
 	if err != nil {
-		return adapter.Observation{Events: events}, fmt.Errorf("reasonix: read %s: %w", src.Path, err)
+		return obs, err
 	}
-	obs := adapter.Observation{
-		Events: events,
-		Checkpoint: &model.SourceCheckpoint{
-			Tool: model.ToolReasonix, SourcePath: src.Path,
-			Size: size, MTimeNS: mtimeNS, Offset: consumed, State: state,
-		},
-	}
-	if schemaErr != nil {
-		// Keep the old checkpoint so fixing a recognized current record does
-		// not require an unrelated append to recover it. Valid events still
-		// reach the ledger and replay under their existing dedup keys.
-		obs.Checkpoint = nil
-		return obs, fmt.Errorf("reasonix: %s: %w", src.Path, schemaErr)
-	}
+	obs.Checkpoint = tail.Checkpoint(a.ID(), src.Path, fi, lines.End(), state)
 	if skipped > 0 {
-		return obs, fmt.Errorf("reasonix: skipped %d unparseable record(s) in %s", skipped, src.Path)
+		err = fmt.Errorf("reasonix: skipped %d unparseable record(s) in %s", skipped, src.Path)
 	}
-	return obs, nil
+	return obs, err
 }
 
-// maxStateBytes bounds each of the two parts that consumedState hashes. It holds
-// about ten records, and each record has a nanosecond timestamp.
-const maxStateBytes = 4096
+var buffers = sync.Pool{New: func() any { return new([4096]byte) }}
 
-// consumedState identifies the first offset bytes of a ledger for the checkpoint:
-// a hash of their first and last part. It moves the read position of f.
 func consumedState(f io.ReadSeeker, offset int64) (string, error) {
+	p := buffers.Get().(*[4096]byte)
+	defer buffers.Put(p)
+	buf := p[:min(offset, int64(len(p)))]
 	sum := sha256.New()
-	size := min(offset, maxStateBytes)
-	for _, from := range []int64{0, offset - size} {
+	for _, from := range []int64{0, offset - int64(len(buf))} {
 		if _, err := f.Seek(from, io.SeekStart); err != nil {
 			return "", err
 		}
-		if _, err := io.CopyN(sum, f, size); err != nil {
+		if _, err := io.ReadFull(f, buf); err != nil {
 			return "", err
 		}
+		sum.Write(buf)
 	}
 	return `{"consumed":"` + hex.EncodeToString(sum.Sum(nil)[:16]) + `"}`, nil
 }
 
-// statsRecord is the ALLOW-LIST of stats fields this adapter reads. Everything
-// else a line carries — now or after some future release — is discarded by
-// encoding/json as it parses and never becomes a value in this process.
-//
-// Every field is a number, a bool or a closed-vocabulary string. There is no
-// field a prompt, a tool argument, a file path or a result could land in, which
-// is what makes the privacy guarantee structural instead of a rule someone has
-// to keep remembering.
-//
-// It is also the audit payload: usage_events.raw is this same shape marshalled
-// back out (auditJSON), which is why the tags carry omitempty. One list, used in
-// both directions — a field this package has not been taught about is neither
-// read nor stored, and the two can never drift apart the way a hand-kept second
-// copy would. The audit payload is therefore built from the allow-list, never
-// by stripping known-bad keys out of the source line, which would start leaking
-// the day the format grows a content field.
 type statsRecord struct {
-	TS     string `json:"ts,omitempty"`     // RFC3339 nanosecond, UTC
-	Model  string `json:"model,omitempty"`  // "<provider>/<model>" ref
-	Source string `json:"source,omitempty"` // surface that spent it: cli, web, acp, ...
+	TS     string `json:"ts,omitempty"`
+	Model  string `json:"model,omitempty"`
+	Source string `json:"source,omitempty"`
 
-	Prompt     int64 `json:"prompt"`                // total input, cache_hit included
-	Completion int64 `json:"completion"`            // total output
-	Reasoning  int64 `json:"reasoning,omitempty"`   // subset of completion
-	CacheHit   int64 `json:"cache_hit,omitempty"`   // cached portion of prompt
-	CacheMiss  int64 `json:"cache_miss,omitempty"`  // uncached portion of prompt
-	CacheWrite int64 `json:"cache_write,omitempty"` // subset of cache_miss written to the cache; since 2.52.0
-	Total      int64 `json:"total"`                 // provider-authoritative total
+	Prompt     int64 `json:"prompt"`
+	Completion int64 `json:"completion"`
+	Reasoning  int64 `json:"reasoning,omitempty"`
+	CacheHit   int64 `json:"cache_hit,omitempty"`
+	CacheMiss  int64 `json:"cache_miss,omitempty"`
+	CacheWrite int64 `json:"cache_write,omitempty"`
+	Total      int64 `json:"total"`
 	Requests   int64 `json:"requests,omitempty"`
 	Turns      int64 `json:"turns,omitempty"`
 
-	// Cost HONESTY, never a cost amount. These drive no arithmetic; they are
-	// the record's own statement of what it does and does not know, kept in the
-	// audit payload so an unpriced row can say why.
 	UsageSource      string `json:"usage_source,omitempty"`
 	CostComplete     *bool  `json:"cost_complete,omitempty"`
 	CostEstimated    *bool  `json:"cost_estimated,omitempty"`
@@ -580,148 +185,206 @@ type statsRecord struct {
 
 var errCurrentTimestamp = fmt.Errorf("%w: current stats record requires a valid ts timestamp", adapter.ErrSourceFormat)
 
-// parseRecord maps one JSONL line onto a usage event. The two failure modes are
-// kept apart: a non-nil error means malformed JSON or a missing current
-// timestamp; ok=false with a nil error means a decoded record has no tokens.
-// Zero-usage bookkeeping is not corruption.
+var boolTrue, boolFalse = true, false
+
+func optBool(o *jscan.Object, key string) *bool {
+	v := o.Get(key)
+	if len(v) == 0 || v.Null() {
+		return nil
+	}
+	if v[0] == 't' {
+		return &boolTrue
+	}
+	if v[0] == 'f' {
+		return &boolFalse
+	}
+	if o.Bad == "" {
+		o.Bad = key
+	}
+	return nil
+}
+
 func parseRecord(line []byte, mtime time.Time, path string) (model.UsageEvent, bool, error) {
-	var rec statsRecord
-	if err := json.Unmarshal(line, &rec); err != nil {
-		if json.Valid(line) {
-			return model.UsageEvent{}, false, fmt.Errorf("%w: decode stats record: %v", adapter.ErrSourceFormat, err)
+	var o jscan.Object
+	return parseRecordObj(&o, line, mtime, path)
+}
+
+func parseRecordObj(o *jscan.Object, line []byte, mtime time.Time, path string) (ev model.UsageEvent, ok bool, err error) {
+	if !o.Parse(line) {
+		if jscan.Valid(line) {
+			return ev, false, fmt.Errorf("%w: decode stats record: non-object JSON", adapter.ErrSourceFormat)
 		}
-		return model.UsageEvent{}, false, err
+		return ev, false, errors.New("invalid JSON")
 	}
-
-	// The current writer always emits ts. Its usage/cost markers distinguish
-	// these records from older tolerated shapes that use the file mtime.
-	// Counter/model/source omissions are valid: the writer uses omitempty.
-	if rec.UsageSource != "" || rec.CostComplete != nil || rec.DisplayComplete != nil {
-		if _, err := time.Parse(time.RFC3339Nano, rec.TS); err != nil {
-			return model.UsageEvent{}, false, errCurrentTimestamp
-		}
+	r := statsRecord{
+		TS: o.Str("ts"), Model: o.Str("model"), Source: o.Str("source"),
+		Prompt: o.Int("prompt"), Completion: o.Int("completion"), Reasoning: o.Int("reasoning"),
+		CacheHit: o.Int("cache_hit"), CacheMiss: o.Int("cache_miss"), CacheWrite: o.Int("cache_write"),
+		Total: o.Int("total"), Requests: o.Int("requests"), Turns: o.Int("turns"),
+		UsageSource: o.Str("usage_source"), CostComplete: optBool(o, "cost_complete"),
+		CostEstimated: optBool(o, "cost_estimated"), DisplayComplete: optBool(o, "display_complete"),
+		DisplayStatus: o.Str("display_status"), IncompleteReason: o.Str("incomplete_reason"),
 	}
-
-	prompt := adapter.NonNeg(rec.Prompt)
-	completion := adapter.NonNeg(rec.Completion)
-	reasoning := adapter.NonNeg(rec.Reasoning)
-	cacheHit := adapter.NonNeg(rec.CacheHit)
-	if cacheHit > prompt {
-		cacheHit = prompt // cached is a SUBSET of prompt; never bill it twice
+	if o.Bad != "" {
+		return ev, false, fmt.Errorf("%w: decode stats record: %s", adapter.ErrSourceFormat, o.Bad)
 	}
-	// The input column is derived from `prompt`, not read from `cache_miss`.
-	// Both are written, and on every live record here they agree
-	// (cache_miss == prompt - cache_hit) — but `total` is built from `prompt`,
-	// so deriving keeps the stored components summing to the authoritative
-	// total even on the day the two disagree. cache_miss stays in the audit
-	// payload as the source's own claim.
-	//
-	// cache_write is a subset of cache_miss, so it leaves the input column. A
-	// record of a version before 2.52.0 does not have it.
-	cacheWrite := min(adapter.NonNeg(rec.CacheWrite), prompt-cacheHit)
-	input := prompt - cacheHit - cacheWrite
-
-	total := adapter.NonNeg(rec.Total)
-	if total == 0 {
+	when, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(r.TS))
+	if (r.UsageSource != "" || r.CostComplete != nil || r.DisplayComplete != nil) && (err != nil || strings.TrimSpace(r.TS) != r.TS) {
+		return ev, false, errCurrentTimestamp
+	}
+	if err != nil {
+		when = mtime
+	}
+	prompt, completion, reasoning := max(0, r.Prompt), max(0, r.Completion), max(0, r.Reasoning)
+	hit := min(prompt, max(0, r.CacheHit))
+	write := min(prompt-hit, max(0, r.CacheWrite))
+	total := r.Total
+	if total <= 0 {
 		total = prompt + completion
 	}
-	if input == 0 && cacheHit == 0 && completion == 0 && reasoning == 0 && total == 0 {
-		// Distinguish legitimate zero/turn/request records from a complete
-		// unrelated object. Only this zero path needs presence information;
-		// decoded counters alone cannot distinguish absent from zero.
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(line, &fields); err != nil {
-			return model.UsageEvent{}, false, fmt.Errorf("%w: expected stats object", adapter.ErrSourceFormat)
-		}
-		for _, name := range []string{"ts", "model", "source", "prompt", "completion", "reasoning", "cache_hit", "cache_miss", "cache_write", "total", "requests", "turn", "turns", "usage_source", "cost_complete", "cost_estimated", "display_complete", "display_status", "incomplete_reason"} {
-			if _, present := fields[name]; present {
-				return model.UsageEvent{}, false, nil
+	if max(prompt, completion, reasoning, total) == 0 {
+		for _, k := range strings.Fields("ts model source prompt completion reasoning cache_hit cache_miss cache_write total requests turn turns usage_source cost_complete cost_estimated display_complete display_status incomplete_reason") {
+			if o.Get(k) != nil {
+				return ev, false, nil
 			}
 		}
-		return model.UsageEvent{}, false, fmt.Errorf("%w: no recognized stats fields", adapter.ErrSourceFormat)
+		return ev, false, fmt.Errorf("%w: no recognized stats fields", adapter.ErrSourceFormat)
 	}
-
-	ev := model.UsageEvent{
-		Tool:     model.ToolReasonix,
-		Model:    rec.Model,
-		Provider: providerOf(rec.Model),
-		// The stats ledger is deliberately content-free: it names no session
-		// and no workspace, so both stay empty — unknown, which is what the
-		// source says, rather than a constant standing in for one.
-		SessionID:           "",
-		Project:             "",
-		EventTime:           eventTime(rec.TS, mtime),
-		InputTokens:         input,
-		OutputTokens:        completion,
-		CacheCreationTokens: cacheWrite,
-		CacheReadTokens:     cacheHit,
-		ReasoningTokens:     reasoning,
-		TotalTokens:         total,
-		SourcePath:          path,
-		Kind:                model.KindUsage,
-		Raw:                 auditJSON(rec),
+	ref := strings.TrimSpace(r.Model)
+	provider := ref[:max(0, strings.IndexByte(ref, '/'))]
+	var w jscan.Writer
+	w.Str("ts", r.TS)
+	w.Str("model", r.Model)
+	w.Str("source", r.Source)
+	w.Int("prompt", r.Prompt)
+	w.Int("completion", r.Completion)
+	w.Opt("reasoning", r.Reasoning)
+	w.Opt("cache_hit", r.CacheHit)
+	w.Opt("cache_miss", r.CacheMiss)
+	w.Opt("cache_write", r.CacheWrite)
+	w.Int("total", r.Total)
+	w.Opt("requests", r.Requests)
+	w.Opt("turns", r.Turns)
+	w.Str("usage_source", r.UsageSource)
+	if r.CostComplete != nil {
+		w.Any("cost_complete", *r.CostComplete)
 	}
-	// No cost is stamped: this surface carries the honesty flags and no amount.
-	// CostMicroUSD stays nil — unpriced, which is not $0 — and the pricing
-	// ladder gets its turn.
-	ev.DedupKey = dedupKey(line)
-	return ev, true, nil
-}
-
-// dedupKey is the stable cross-poll identity: reasonix|<sha256 of the record's
-// own bytes>. No path, no offset, no read position — see the package doc.
-func dedupKey(line []byte) string {
+	if r.CostEstimated != nil {
+		w.Any("cost_estimated", *r.CostEstimated)
+	}
+	if r.DisplayComplete != nil {
+		w.Any("display_complete", *r.DisplayComplete)
+	}
+	w.Str("display_status", r.DisplayStatus)
+	w.Str("incomplete_reason", r.IncompleteReason)
 	sum := sha256.Sum256(line)
-	return model.ToolReasonix + "|" + hex.EncodeToString(sum[:16])
+	return model.UsageEvent{Tool: model.ToolReasonix, Model: r.Model, Provider: provider, EventTime: when.UTC(),
+		InputTokens: prompt - hit - write, OutputTokens: completion, CacheCreationTokens: write, CacheReadTokens: hit,
+		ReasoningTokens: reasoning, TotalTokens: total, SourcePath: path, Kind: model.KindUsage, Raw: w.String(),
+		DedupKey: model.ToolReasonix + "|" + hex.EncodeToString(sum[:16])}, true, nil
 }
 
-// providerOf returns the billing identity named by a "<provider>/<model>" ref,
-// which is how Reasonix itself derives it. A ref with no slash names no
-// provider, and empty means unknown rather than a guess.
-func providerOf(ref string) string {
-	ref = strings.TrimSpace(ref)
-	if i := strings.IndexByte(ref, '/'); i > 0 {
-		return ref[:i]
+var configVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
+
+const configFileName, statsDirName, defaultHomeDir = "config.toml", "stats", ".reasonix"
+
+// StatsDir returns the default ledger directory for the selected state root.
+func StatsDir(cfg adapter.DiscoverConfig) string {
+	if root := stateRoot(cfg); root != "" {
+		return filepath.Join(root, statsDirName)
 	}
 	return ""
 }
 
-// eventTime parses the record's own timestamp. The bucket comes from THIS, never
-// from the file name: the daily files are cut on the WRITER's local calendar, so
-// a record in 2026-08-16.jsonl can legitimately carry a UTC timestamp on the
-// 15th (any zone east of UTC crosses midnight early), and dating it by its file
-// would move usage between days for every user not on UTC.
-func eventTime(ts string, fallback time.Time) time.Time {
-	ts = strings.TrimSpace(ts)
-	if ts == "" {
-		return fallback
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, ts); err == nil {
-			return t.UTC()
+func stateRoot(cfg adapter.DiscoverConfig) string {
+	for _, v := range []string{cfg.Overrides[model.ToolReasonix], os.Getenv(StateHomeEnv), os.Getenv(HomeEnv)} {
+		if strings.TrimSpace(v) == "" {
+			continue
 		}
+		dir := expandTilde(strings.TrimSpace(expandVars(strings.TrimSpace(v), 0)), cfg.Home)
+		if dir == "" {
+			return ""
+		}
+		abs, _ := filepath.Abs(dir)
+		return cmp.Or(abs, filepath.Clean(dir))
 	}
-	return fallback
+	if cfg.Home == "" {
+		return ""
+	}
+	return filepath.Join(cfg.Home, defaultHomeDir)
 }
 
-// auditJSON re-marshals the allow-listed fields into usage_events.raw: the
-// counters an audit of the stored accounting needs, plus the cost-honesty flags
-// that explain an unpriced row. It re-emits the source's own field names so an
-// auditor can compare the payload against the line field for field — including
-// cache_miss, which the ledger's columns do not carry because the input count is
-// derived from prompt instead.
-//
-// A marshal failure yields no payload rather than a partial one: raw is an audit
-// record, and half of one is worse than none.
-func auditJSON(rec statsRecord) string {
-	b, err := json.Marshal(rec)
+func expandTilde(v, home string) string {
+	if home != "" && (v == "~" || strings.HasPrefix(v, "~/")) {
+		return filepath.Join(home, v[1:])
+	}
+	return v
+}
+
+// Roots accept bare names and nested defaults up to eight levels deep.
+// The TOML writer expands only braced names, without recursing on defaults.
+var rootVar = regexp.MustCompile(`\$(?:[A-Za-z_]\w*|\{` + strings.Repeat(`(?:[^{}]|\{`, 8) + `[^{}]*` + strings.Repeat(`\})*`, 8) + `\})`)
+
+func expandVars(s string, depth int) string {
+	if depth > 8 || !strings.Contains(s, "$") {
+		return s
+	}
+	return rootVar.ReplaceAllStringFunc(s, func(ref string) string {
+		name, def, _ := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(ref[1:], "{"), "}"), ":-")
+		name = strings.TrimSpace(name)
+		if v, _ := os.LookupEnv(name); v != "" || name == "" {
+			return v
+		}
+		return expandVars(def, depth+1)
+	})
+}
+
+func configuredStatsDir(cfg adapter.DiscoverConfig) string {
+	if strings.TrimSpace(cfg.Overrides[model.ToolReasonix]) != "" || strings.TrimSpace(os.Getenv(StateHomeEnv)) != "" {
+		return ""
+	}
+	home := stateRoot(cfg)
+	if home == "" {
+		return ""
+	}
+	f, err := os.Open(filepath.Join(home, configFileName))
 	if err != nil {
 		return ""
 	}
-	return string(b)
+	defer f.Close()
+	state := configVar.ReplaceAllStringFunc(strings.TrimSpace(storageState(f)), func(ref string) string {
+		part := configVar.FindStringSubmatch(ref)
+		v, _ := os.LookupEnv(part[1])
+		return cmp.Or(v, part[2])
+	})
+	dir := expandTilde(state, cfg.Home)
+	if !filepath.IsAbs(dir) {
+		return ""
+	}
+	return filepath.Join(dir, statsDirName)
 }
 
-// trimLine strips the trailing newline and any surrounding whitespace, leaving
-// the exact bytes the dedup key hashes. Trimming matters: a writer that later
-// switches to CRLF must not re-key every record it has already written.
-func trimLine(raw []byte) []byte { return bytes.TrimSpace(raw) }
+func storageState(r io.Reader) string {
+	inStorage := false
+	for sc := bufio.NewScanner(r); sc.Scan(); {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "[") {
+			name, _, _ := strings.Cut(line[1:], "]")
+			inStorage = strings.TrimSpace(name) == "storage"
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !inStorage || !ok || strings.Trim(key, " \t\"'") != "state" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if strings.HasPrefix(value, "'") {
+			value, _, _ = strings.Cut(value[1:], "'")
+			return value
+		}
+		quoted, _ := strconv.QuotedPrefix(value)
+		value, _ = strconv.Unquote(quoted)
+		return value
+	}
+	return ""
+}

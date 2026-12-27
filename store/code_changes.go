@@ -2,29 +2,10 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
-
-// Code changes are mutable source snapshots, independent of append-only usage.
-// Keep this definition in sync with the fresh schema in schema.sql.
-const codeChangesTableDDL = `CREATE TABLE IF NOT EXISTS code_changes (
-  tool               TEXT    NOT NULL CHECK (tool <> ''),
-  change_id          TEXT    NOT NULL CHECK (change_id <> ''),
-  session_id         TEXT    NOT NULL CHECK (session_id <> ''),
-  project            TEXT    NOT NULL DEFAULT '',
-  known              INTEGER NOT NULL CHECK (known IN (0, 1)),
-  lines_added        INTEGER NOT NULL CHECK (lines_added >= 0),
-  lines_removed      INTEGER NOT NULL CHECK (lines_removed >= 0),
-  updated_at_unix_ms INTEGER NOT NULL,
-  observed_time_unix INTEGER NOT NULL,
-  PRIMARY KEY (tool, change_id),
-  CHECK (known = 1 OR (lines_added = 0 AND lines_removed = 0))
-) WITHOUT ROWID`
-
-const codeChangesSessionIndexDDL = `CREATE INDEX IF NOT EXISTS idx_code_changes_session ON code_changes(tool, session_id, project)`
 
 // CodeChangeSummary totals the latest reported snapshots for one session.
 // UnknownChanges counts snapshots whose line counts are unavailable.
@@ -59,11 +40,8 @@ func (s *Reader) SessionCodeChanges(ctx context.Context, tool, sessionID, projec
 	return out, nil
 }
 
-func upsertCodeChangesTx(ctx context.Context, tx *sql.Tx, changes []model.CodeChange) (int, error) {
-	if len(changes) == 0 {
-		return 0, nil
-	}
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO code_changes (
+func upsertCodeChangesTx(ctx context.Context, tx *batchTx, changes []model.CodeChange) (int, error) {
+	const q = `INSERT INTO code_changes (
 		tool, change_id, session_id, project, known, lines_added, lines_removed,
 		updated_at_unix_ms, observed_time_unix
 	) VALUES (?,?,?,?,?,?,?,?,?)
@@ -75,11 +53,7 @@ func upsertCodeChangesTx(ctx context.Context, tx *sql.Tx, changes []model.CodeCh
 		AND (excluded.updated_at_unix_ms <> code_changes.updated_at_unix_ms
 			OR excluded.session_id <> code_changes.session_id OR excluded.project <> code_changes.project
 			OR excluded.known <> code_changes.known OR excluded.lines_added <> code_changes.lines_added
-			OR excluded.lines_removed <> code_changes.lines_removed)`)
-	if err != nil {
-		return 0, fmt.Errorf("store: prepare code changes: %w", err)
-	}
-	defer stmt.Close()
+			OR excluded.lines_removed <> code_changes.lines_removed)`
 	var changed int
 	for _, c := range changes {
 		if c.Tool == "" || c.ChangeID == "" || c.SessionID == "" || c.UpdatedAt.IsZero() {
@@ -88,12 +62,8 @@ func upsertCodeChangesTx(ctx context.Context, tx *sql.Tx, changes []model.CodeCh
 		if c.LinesAdded < 0 || c.LinesRemoved < 0 || (!c.Known && (c.LinesAdded != 0 || c.LinesRemoved != 0)) {
 			return 0, fmt.Errorf("store: code change %q/%q has invalid line counts", c.Tool, c.ChangeID)
 		}
-		observed := c.ObservedTime
-		if observed.IsZero() {
-			observed = c.UpdatedAt
-		}
-		result, err := stmt.ExecContext(ctx, c.Tool, c.ChangeID, c.SessionID, c.Project, c.Known,
-			c.LinesAdded, c.LinesRemoved, c.UpdatedAt.UnixMilli(), observed.Unix())
+		result, err := tx.ExecContext(ctx, q, c.Tool, c.ChangeID, c.SessionID, c.Project, c.Known,
+			c.LinesAdded, c.LinesRemoved, c.UpdatedAt.UnixMilli(), observed(c.UpdatedAt, c.ObservedTime))
 		if err != nil {
 			return 0, fmt.Errorf("store: upsert code change %q/%q: %w", c.Tool, c.ChangeID, err)
 		}

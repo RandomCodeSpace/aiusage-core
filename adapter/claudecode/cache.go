@@ -1,25 +1,25 @@
 package claudecode
 
 import (
-	"bytes"
-	"encoding/gob"
-	"fmt"
+	"encoding/binary"
+	"errors"
+	"maps"
+	"math"
 	"sync"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
-// cacheMaxBytes limits the compressed blocks that one adapter keeps, over all
-// roots. A file that does not fit is parsed again in each pass that follows a
-// change. The files already in the cache stay: each pass reads all files in the
-// same order, so replacing the oldest entry would empty the cache every time.
+// cacheMaxBytes limits the blocks of one adapter, over all roots. A file that
+// does not fit is parsed again in each changed pass. The others stay: a pass
+// reads the files in a fixed order, so to replace the oldest would empty it.
 const cacheMaxBytes = 64 << 20
 
-// parseCache keeps one compressed block for each unchanged transcript. Most of
-// the parsed text repeats inside a file, so a block is far smaller than the
-// records it holds. mu also guards the entries of roots and size.
+// parseCache keeps one compressed block for each unchanged transcript. mu guards
+// everything. The zero value keeps nothing.
 type parseCache struct {
 	mu    sync.Mutex
 	roots map[string]map[string]cachedFile
@@ -33,17 +33,34 @@ type cachedFile struct {
 	err   error // the malformed records that the complete read reported
 }
 
+// parsedFile holds the records of one transcript before they are joined, so that
+// a message in two files is still one turn.
+type parsedFile struct {
+	candidates []candidate
+	hooks      []model.ActivityEvent
+	err        error
+}
+
 func newParseCache() *parseCache {
 	return &parseCache{roots: make(map[string]map[string]cachedFile), limit: cacheMaxBytes}
 }
 
-func (c *parseCache) root(path string) map[string]cachedFile {
-	files := c.roots[path]
-	if files == nil {
-		files = make(map[string]cachedFile)
-		c.roots[path] = files
+// root returns the entries of one root, without those of deleted files.
+func (c *parseCache) root(path string, files []transcript) map[string]cachedFile {
+	if c.roots == nil {
+		return map[string]cachedFile{}
 	}
-	return files
+	if c.roots[path] == nil {
+		c.roots[path] = map[string]cachedFile{}
+	}
+	gone := maps.Clone(c.roots[path])
+	for _, f := range files {
+		delete(gone, f.path)
+	}
+	for file := range gone {
+		c.drop(c.roots[path], file)
+	}
+	return c.roots[path]
 }
 
 func (c *parseCache) drop(files map[string]cachedFile, path string) {
@@ -51,124 +68,195 @@ func (c *parseCache) drop(files map[string]cachedFile, path string) {
 	delete(files, path)
 }
 
-// load returns the parsed file at path if it is cached for stamp. A block that
-// cannot be read is dropped and reported as absent, so the caller reads the
-// transcript again.
+// load returns the parsed file at path if it is cached for stamp. The caller
+// reads the transcript again when its block is damaged.
 func (c *parseCache) load(files map[string]cachedFile, path string, stamp fileStamp) (parsedFile, bool) {
 	f, ok := files[path]
 	if !ok || f.stamp != stamp {
 		return parsedFile{}, false
 	}
 	p, err := unpack(f.block)
-	if err != nil {
-		c.drop(files, path)
-		return parsedFile{}, false
-	}
 	p.err = f.err
-	return p, true
+	return p, err == nil
 }
 
 // store replaces the entry of path if the new block fits.
 func (c *parseCache) store(files map[string]cachedFile, path string, stamp fileStamp, p parsedFile) {
 	c.drop(files, path)
-	block, err := pack(p)
-	if err != nil || c.size+len(block) > c.limit {
+	if c.size >= c.limit {
 		return
 	}
-	files[path] = cachedFile{stamp: stamp, block: block, err: p.err}
-	c.size += len(block)
+	if block, err := pack(p); err == nil && c.size+len(block) <= c.limit {
+		files[path] = cachedFile{stamp: stamp, block: block, err: p.err}
+		c.size += len(block)
+	}
 }
-
-// The packed types mirror candidate with exported fields, which gob requires.
-// A new field of candidate, toolCall or turnContext must be added here too.
-// gob reads a pointer to zero back as nil. That is safe for the only pointer,
-// UsageEvent.CostMicroUSD: this adapter never sets it.
-type (
-	packedFile struct {
-		Candidates []packedCandidate
-		Hooks      []model.ActivityEvent
-	}
-	packedCandidate struct {
-		Event       model.UsageEvent
-		MessageID   string
-		RequestID   string
-		IsSidechain bool
-		HasSpeed    bool
-		Cost        float64
-		Total       int64
-		Calls       []packedCall
-		Contexts    []packedContext
-	}
-	packedCall struct {
-		ID, Fallback string
-		Kind         model.ActivityKind
-		Name         string
-	}
-	packedContext struct {
-		Dim   model.TurnDimension
-		Value string
-	}
-)
 
 // Both are safe for concurrent use. The options are constant and valid, so the
 // constructors cannot fail. A frame has a checksum, and the decoder verifies it.
 var (
 	blockEncoder, _ = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	blockDecoder, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	scratch         = sync.Pool{New: func() any { return new([]byte) }}
 )
 
-// pack returns the compressed records of p, or nil if it has none.
 func pack(p parsedFile) ([]byte, error) {
-	if len(p.candidates) == 0 && len(p.hooks) == 0 {
-		return nil, nil
-	}
-	f := packedFile{Candidates: make([]packedCandidate, len(p.candidates)), Hooks: p.hooks}
-	for i, c := range p.candidates {
-		out := packedCandidate{
-			Event: c.event, MessageID: c.messageID, RequestID: c.requestID,
-			IsSidechain: c.isSidechain, HasSpeed: c.hasSpeed, Cost: c.cost, Total: c.total,
-		}
-		for _, k := range c.calls {
-			out.Calls = append(out.Calls, packedCall{ID: k.id, Fallback: k.fallback, Kind: k.kind, Name: k.name})
-		}
-		for _, x := range c.contexts {
-			out.Contexts = append(out.Contexts, packedContext{Dim: x.dim, Value: x.value})
-		}
-		f.Candidates[i] = out
-	}
-	var raw bytes.Buffer
-	if err := gob.NewEncoder(&raw).Encode(f); err != nil {
-		return nil, fmt.Errorf("claude-code: encode cache block: %w", err)
-	}
-	// Clone drops the spare capacity, which the size limit does not count.
-	return bytes.Clone(blockEncoder.EncodeAll(raw.Bytes(), nil)), nil
+	buf := scratch.Get().(*[]byte)
+	defer scratch.Put(buf)
+	c := codec{raw: (*buf)[:0], index: map[string]int64{}}
+	c.file(&p)
+	*buf = c.raw
+	block := blockEncoder.EncodeAll(c.raw, nil)
+	return append(make([]byte, 0, len(block)), block...), nil // the limit counts no spare capacity
 }
 
-func unpack(block []byte) (parsedFile, error) {
-	if len(block) == 0 {
-		return parsedFile{}, nil
-	}
-	raw, err := blockDecoder.DecodeAll(block, nil)
+func unpack(block []byte) (p parsedFile, err error) {
+	buf := scratch.Get().(*[]byte)
+	defer scratch.Put(buf)
+	raw, err := blockDecoder.DecodeAll(block, (*buf)[:0])
 	if err != nil {
-		return parsedFile{}, fmt.Errorf("claude-code: decompress cache block: %w", err)
+		return p, err
 	}
-	var f packedFile
-	if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&f); err != nil {
-		return parsedFile{}, fmt.Errorf("claude-code: decode cache block: %w", err)
-	}
-	p := parsedFile{candidates: make([]candidate, len(f.Candidates)), hooks: f.Hooks}
-	for i, c := range f.Candidates {
-		out := candidate{
-			event: c.Event, messageID: c.MessageID, requestID: c.RequestID,
-			isSidechain: c.IsSidechain, hasSpeed: c.HasSpeed, cost: c.Cost, total: c.Total,
-		}
-		for _, k := range c.Calls {
-			out.calls = append(out.calls, toolCall{id: k.ID, fallback: k.Fallback, kind: k.Kind, name: k.Name})
-		}
-		for _, x := range c.Contexts {
-			out.contexts = append(out.contexts, turnContext{dim: x.Dim, value: x.Value})
-		}
-		p.candidates[i] = out
+	*buf = raw
+	c := codec{raw: raw, text: string(raw), reads: true}
+	if c.file(&p); c.bad || c.pos != len(raw) {
+		return parsedFile{}, errors.New("claude-code: damaged cache block")
 	}
 	return p, nil
+}
+
+// codec writes a block, or reads one. The same walk over the fields does both,
+// so the directions cannot differ. A block has each string once, and then its
+// number. A string that is read shares the memory of the block.
+type codec struct {
+	raw   []byte
+	reads bool
+
+	index map[string]int64 // number of each string that was written
+
+	text string // raw, as the memory of the strings
+	pos  int
+	seen []string // the strings that were read, by number
+	bad  bool
+}
+
+func (c *codec) num(n *int64) {
+	if !c.reads {
+		c.raw = binary.AppendVarint(c.raw, *n)
+		return
+	}
+	v, size := binary.Varint(c.raw[c.pos:])
+	if size <= 0 {
+		c.bad, c.pos, v, size = true, len(c.raw), 0, 0
+	}
+	*n, c.pos = v, c.pos+size
+}
+
+func (c *codec) nums(all ...*int64) {
+	for _, n := range all {
+		c.num(n)
+	}
+}
+
+func (c *codec) strs(all ...*string) {
+	for _, s := range all {
+		id, known := c.index[*s]
+		if !known {
+			id = int64(len(c.index))
+		}
+		c.num(&id)
+		if c.reads {
+			known = id >= 0 && id < int64(len(c.seen))
+		}
+		switch {
+		case known && c.reads:
+			*s = c.seen[id]
+		case known:
+		case c.reads:
+			if size := c.count(); !c.bad {
+				*s = c.text[c.pos : c.pos+size]
+				c.pos += size
+				c.seen = append(c.seen, *s)
+			}
+		default:
+			c.index[*s] = id
+			c.raw = append(binary.AppendVarint(c.raw, int64(len(*s))), *s...)
+		}
+	}
+}
+
+// count reads a length. Every counted item needs a byte or more.
+func (c *codec) count() int {
+	var n int64
+	if c.num(&n); n < 0 || n > int64(len(c.raw)-c.pos) {
+		c.bad, n = true, 0
+	}
+	return int(n)
+}
+
+func (c *codec) flag(b *bool) {
+	n := int64(0)
+	if *b {
+		n = 1
+	}
+	c.num(&n)
+	*b = n == 1
+}
+
+func (c *codec) time(t *time.Time) {
+	sec, ns := t.Unix(), int64(t.Nanosecond())
+	c.nums(&sec, &ns)
+	*t = time.Unix(sec, ns).UTC()
+}
+
+func list[T any](c *codec, s *[]T, item func(*T)) {
+	if c.reads {
+		if n := c.count(); n > 0 {
+			*s = make([]T, n)
+		}
+	} else {
+		c.raw = binary.AppendVarint(c.raw, int64(len(*s)))
+	}
+	for i := range *s {
+		item(&(*s)[i])
+	}
+}
+
+func (c *codec) file(p *parsedFile) {
+	list(c, &p.candidates, func(r *candidate) {
+		c.event(&r.event)
+		c.strs(&r.messageID, &r.requestID)
+		c.flag(&r.isSidechain)
+		c.flag(&r.hasSpeed)
+		cost := int64(math.Float64bits(r.cost))
+		c.nums(&cost, &r.total)
+		r.cost = math.Float64frombits(uint64(cost))
+		list(c, &r.calls, func(k *toolCall) { c.strs(&k.id, &k.fallback, (*string)(&k.kind), &k.name) })
+		list(c, &r.contexts, func(x *turnContext) { c.strs((*string)(&x.dim), &x.value) })
+	})
+	list(c, &p.hooks, func(a *model.ActivityEvent) {
+		c.strs(&a.Tool, (*string)(&a.Kind), &a.Name, &a.SessionID, &a.Project, &a.Model, &a.UsageDedupKey,
+			&a.MessageID, &a.RequestID, &a.SourcePath, &a.DedupKey)
+		seq, calls := int64(a.TurnSeq), int64(a.CallsInTurn)
+		c.nums(&a.ID, &seq, &calls)
+		a.TurnSeq, a.CallsInTurn = int(seq), int(calls)
+		c.time(&a.EventTime)
+		c.time(&a.ObservedTime)
+	})
+}
+
+func (c *codec) event(e *model.UsageEvent) {
+	c.strs(&e.Tool, &e.Model, &e.Provider, &e.ServiceTier, &e.SessionID, &e.Project, &e.PriceSource, &e.RequestID,
+		&e.MessageID, &e.SourcePath, &e.DedupKey, (*string)(&e.Kind), &e.Raw)
+	c.nums(&e.ID, &e.InputTokens, &e.OutputTokens, &e.CacheCreationTokens, &e.CacheReadTokens, &e.ReasoningTokens,
+		&e.TotalTokens, &e.CacheTTL.Ephemeral5m, &e.CacheTTL.Ephemeral1h)
+	c.time(&e.EventTime)
+	c.time(&e.ObservedTime)
+	priced := e.CostMicroUSD != nil
+	if c.flag(&priced); priced {
+		if c.reads {
+			e.CostMicroUSD = new(int64)
+		}
+		c.num(e.CostMicroUSD)
+	}
 }

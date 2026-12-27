@@ -277,3 +277,16 @@ func TestV2FailedCompactionCountsWithoutModel(t *testing.T) {
 	applyObservation(t, ledger, obs, 1, 0)
 	applyObservation(t, ledger, incremental(t, src, nil), 0, 0)
 }
+
+func TestV2NonIntegerToolTimestampAccepted(t *testing.T) {
+	db, src := v2DB(t)
+	execSource(t, db, `INSERT INTO session_message VALUES ('m1', 's', 'assistant', 1730000001000,
+		'{"model":{"id":"claude-sonnet-4-6","providerID":"anthropic"},"time":{"created":1730000001000,"completed":1730000002000},"tokens":{"input":10,"output":5,"cache":{"read":0,"write":0}},"content":[{"type":"tool","id":"c1","name":"read","time":{"created":1730000001000.5}},{"type":"tool","id":"c2","name":"write","time":{"created":"2026-05-01T10:00:00Z"}}]}')`)
+	obs, err := New().(adapter.Incremental).CollectIncremental(context.Background(), src, nil)
+	if err != nil {
+		t.Fatalf("v2 non-integer tool timestamp failed: %v", err)
+	}
+	if len(obs.Events) != 1 || len(obs.Activity) != 2 || obs.Checkpoint == nil {
+		t.Fatalf("got events=%d activity=%d ckpt=%v; want 1, 2, non-nil", len(obs.Events), len(obs.Activity), obs.Checkpoint != nil)
+	}
+}

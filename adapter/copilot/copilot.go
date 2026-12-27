@@ -1,41 +1,18 @@
-// Package copilot implements the event-level adapter for GitHub Copilot CLI.
+// Package copilot reads the GitHub Copilot CLI. It writes three sources, and
+// each one is used for one fact only, so that nothing counts twice:
 //
-// THREE SURFACES, ONE AUTHORITATIVE FACT EACH (issue #69). Copilot writes three
-// unrelated local artefacts and each of them is the best record of exactly one
-// thing; reading any of them for what another owns is how this adapter would
-// double count.
+//   - otel/**/*.jsonl and the file of COPILOT_OTEL_FILE_EXPORTER_PATH: tokens and
+//     tool calls. The user must turn this export on.
+//   - session-store.db: the cost of sub-agent calls, which the export omits.
+//   - session-state/<id>/events.jsonl: skills and hooks. It also has the tool
+//     calls, under other ids, and running cost totals. Those are not read.
 //
-//   - ~/.copilot/otel/**/*.jsonl — TOKENS. The OpenTelemetry JSONL the CLI
-//     writes when the user enables file export, plus the single file named by
-//     COPILOT_OTEL_FILE_EXPORTER_PATH. Its per-call counts are exact: measured
-//     against the vendor's own ledger over one session, input 975,612, output
-//     15,237, cache_read 811,374 and cache_write 56,061 agree TO THE UNIT on
-//     both surfaces. It is also the only surface that carries the tool-call
-//     spans this adapter's activity rows are keyed from. When it is absent the
-//     adapter returns no usage at all — the export is opt-in, and doctor
-//     surfaces that.
-//   - ~/.copilot/session-store.db — COST, and nothing else here reads it.
-//     See cost.go.
-//   - ~/.copilot/session-state/<id>/events.jsonl — SKILLS AND HOOKS, which
-//     OTEL names nowhere. See events.go.
-//
-// Each OTEL record can describe the same model call from several vantage points
-// (chat span, inference log, agent-turn log, agent-summary span). We keep the
-// highest-priority record per shared traceId / gen_ai.response.id and suppress
-// the rest so a single call is counted once.
-//
-// ACTIVITY (tool calls) comes from `execute_tool` SPANS only, never from the
-// metric records that share the file — see activity.go, which explains why the
-// difference is a 226x one.
-//
-// CRITICAL: strictly read-only. Files are opened O_RDONLY, the session store is
-// opened mode=ro + query_only(1); nothing under the agent's directories is
-// created, locked, or modified.
+// It only reads. It takes no lock and changes nothing below ~/.copilot.
 package copilot
 
 import (
-	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"encoding/json"
@@ -43,91 +20,54 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/find"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/jscan"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/rodb"
+	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/tail"
 	"github.com/RandomCodeSpace/aiusage-core/adapter/internal/tokenutil"
 	"github.com/RandomCodeSpace/aiusage-core/model"
 )
 
-// attrMarker fast-skips JSONL lines that cannot carry usage attributes.
-const attrMarker = `"attributes"`
-
-// ExporterEnv names the single-file OTEL exporter override. It stays the ONLY
-// environment variable this adapter consults: the CLI package ships no override
-// for the session store or the session-state root (verified against 1.0.80), so
-// there is nothing further for cmd.discoveryEnv to be taught about.
+// ExporterEnv names the variable with the path of a single export file. It is
+// the only variable that moves a Copilot source.
 const ExporterEnv = "COPILOT_OTEL_FILE_EXPORTER_PATH"
 
-// Layout under the discovery root. All three surfaces live side by side in one
-// directory the CLI owns.
+// PriceSourceAIU labels a cost that Copilot itself put on a call.
+const PriceSourceAIU = "copilot-nano-aiu"
+
 const (
 	copilotDirName  = ".copilot"
 	otelDirName     = "otel"
 	costDBName      = "session-store.db"
 	sessionStateDir = "session-state"
 	eventsFileName  = "events.jsonl"
-)
 
-// Source kinds carried in Source.Meta["kind"], and the other Meta keys.
-//
-// The cost database rides on the OTEL source rather than being a source of its
-// own, and that is forced by what cost IS here: a field of the usage row, not a
-// record. A separate source could only report cost by minting a SECOND usage
-// event for a call the OTEL source already reported — precisely the double
-// count this split exists to avoid.
-const (
-	kindOTEL   = "otel"
-	kindEvents = "events"
-
+	// Members of Source.Meta. The cost database is not a source of its own: a cost
+	// is a field of a usage row, and a second row would count the call again.
 	metaKind    = "kind"
 	metaCostDB  = "cost_db"
 	metaSession = "session"
+	kindOTEL    = "otel"
+	kindEvents  = "events"
+
+	driverName   = "sqlite"
+	maxLineBytes = 16 << 20
+	// eventsState marks a checkpoint that knows skill.invoked_ref. A file without
+	// it is read once more. Change it when a new record type is read.
+	eventsState = "skill-ref"
+	// nanoAIUPerMicroUSD: 1e9 nano-AIU are one AI credit, which is 0.01 USD.
+	nanoAIUPerMicroUSD = 100_000
 )
 
-// recordSource classifies an OTEL record. Lower value = higher priority; a
-// higher-priority record for the same trace/response suppresses lower ones.
-type recordSource int
-
-const (
-	srcChatSpan recordSource = iota
-	srcInferenceLog
-	srcAgentTurnLog
-	srcAgentSummarySpan
-)
-
-// model attribute keys, in preference order.
-var modelAttrs = []string{"gen_ai.response.model", "gen_ai.request.model"}
-
-// nanoAIUAttr is the vendor's per-call valuation in nano-AI-units, and
-// agentNameAttr is the subagent name on an invoke_agent span. Both are read
-// only from the span this adapter is already looking at.
-const (
-	nanoAIUAttr   = "github.copilot.nano_aiu"
-	agentNameAttr = "gen_ai.agent.name"
-)
-
-// sessionAttr pairs a session attribute key with its priority (higher wins).
-type sessionAttr struct {
-	key      string
-	priority int
-}
-
-var sessionAttrs = []sessionAttr{
-	{"gen_ai.conversation.id", 3},
-	{"copilot_chat.session_id", 3},
-	{"copilot_chat.chat_session_id", 3},
-	{"session.id", 3},
-	{"github.copilot.interaction_id", 2},
-	{"gen_ai.response.id", 1},
-}
-
-// Adapter reads GitHub Copilot CLI OpenTelemetry usage exports.
+// Adapter reads the exports and session events of the Copilot CLI.
 type Adapter struct{}
 
 // New returns a Copilot adapter.
@@ -139,1189 +79,738 @@ func (Adapter) ID() string { return model.ToolCopilot }
 // DisplayName returns the human-friendly name.
 func (Adapter) DisplayName() string { return "GitHub Copilot" }
 
-// Capabilities declares what this project can say about Copilot.
-//
-// Cost is VENDOR-reported: cost.go stamps PriceSourceAIU from the vendor's own
-// nano-AI-unit valuation, which collect.stampCost is forbidden to overwrite
-// with a rate-card estimate. Activity is RECORDED BUT UNATTRIBUTED because an
-// execute_tool span's parent is the invoke_agent span, which makes it a SIBLING
-// of the chat spans the usage rows are built from rather than their child.
+// Capabilities declares a vendor cost, and unattributed activity: a tool span is
+// a sibling of the chat spans, so nothing names the turn that paid for it.
 func (Adapter) Capabilities() model.ToolCapability {
 	return model.ToolCapability{
-		Tool:      model.ToolCopilot,
-		Cost:      model.CostVendor,
-		Activity:  model.ActivityUnattributed,
-		Reasoning: model.ReasoningReportFor(model.ToolCopilot),
-		Tier:      model.TierLive,
+		Tool: model.ToolCopilot, Cost: model.CostVendor, Activity: model.ActivityUnattributed,
+		Reasoning: model.ReasoningReportFor(model.ToolCopilot), Tier: model.TierLive,
 	}
 }
 
-// Discover finds every OTEL JSONL file under <root>/.copilot/otel (recursively)
-// and, additively, the file named by COPILOT_OTEL_FILE_EXPORTER_PATH with its
-// rolled-over archives, then every <root>/.copilot/session-state/<id>/events.jsonl. Each file becomes
-// one Source; the session store rides along on the OTEL sources as
-// Meta["cost_db"] rather than becoming one of its own (see the metaCostDB
-// comment). Every absence is normal and reported as no source and no error: the
-// OTEL export is opt-in, and events.jsonl is written LAZILY — a session opened
-// and abandoned without a prompt has a directory and no events file at all
-// (measured: 2 of 3 local session directories).
-func (a Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
-	root := cfg.Root(model.ToolCopilot, "")
-	seen := make(map[string]struct{})
-	var sources []adapter.Source
-
-	costDB := ""
-	if root != "" {
-		if p, ok := absFile(filepath.Join(root, copilotDirName, costDBName)); ok {
-			costDB = p
-		}
+// Discover lists the exports, the archives of a rolled-over export and the event
+// file of each session. All of them are optional.
+func (Adapter) Discover(ctx context.Context, cfg adapter.DiscoverConfig) ([]adapter.Source, error) {
+	srcs := find.Sources{Tool: model.ToolCopilot, Class: model.EventLevel}
+	dir := cfg.Root(model.ToolCopilot, "")
+	if dir != "" {
+		dir = absolute(filepath.Join(dir, copilotDirName))
 	}
-
-	add := func(path string) {
-		if abs, err := filepath.Abs(path); err == nil {
-			path = abs
-		}
-		if _, dup := seen[path]; dup {
-			return
-		}
-		seen[path] = struct{}{}
+	export := func(path string, _ fs.DirEntry) {
 		meta := map[string]string{metaKind: kindOTEL}
-		if costDB != "" {
-			meta[metaCostDB] = costDB
+		if db := filepath.Join(dir, costDBName); dir != "" && find.IsFile(db) {
+			meta[metaCostDB] = db
 		}
-		sources = append(sources, adapter.Source{
-			Tool:  model.ToolCopilot,
-			Class: model.EventLevel,
-			Path:  path,
-			Label: "GitHub Copilot OTEL: " + path,
-			Meta:  meta,
-		})
+		srcs.Add(path, "GitHub Copilot OTEL: "+path, meta)
 	}
-
-	if root != "" {
-		otelDir := filepath.Join(root, copilotDirName, otelDirName)
-		if fi, err := os.Stat(otelDir); err == nil && fi.IsDir() {
-			_ = filepath.WalkDir(otelDir, func(p string, de fs.DirEntry, err error) error {
-				if err != nil {
-					return nil // skip unreadable subtrees, keep walking
-				}
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if de.IsDir() || !strings.HasSuffix(de.Name(), ".jsonl") {
-					return nil
-				}
-				if !adapter.WalkEntryIsFile(de, p) {
-					return nil
-				}
-				add(p)
-				return nil
-			})
-		}
+	if dir != "" {
+		jsonl := func(name string) bool { return strings.HasSuffix(name, ".jsonl") }
+		_ = find.Walk(ctx, filepath.Join(dir, otelDirName), jsonl, export)
 	}
-
 	if env := strings.TrimSpace(os.Getenv(ExporterEnv)); env != "" {
-		if p, ok := absFile(env); ok { // an open of a named pipe would block
-			add(p)
+		env = absolute(env)
+		if find.IsFile(env) { // to open a named pipe would block
+			export(env, nil)
 		}
-		for _, p := range rolloverArchives(env) {
-			add(p)
+		for _, path := range archives(env) {
+			export(path, nil)
 		}
 	}
-
-	if root != "" {
-		stateDir := filepath.Join(root, copilotDirName, sessionStateDir)
-		// os.ReadDir sorts by name, so the walk order is lexical and the same on
-		// every pass. Nothing here depends on it — the dedup keys are the
-		// provider's own event ids — but a deterministic order keeps a diff of
-		// two runs readable.
-		entries, err := os.ReadDir(stateDir)
-		if err != nil {
-			entries = nil // no session-state directory: normal, nothing to read
-		}
-		for _, de := range entries {
-			if ctx.Err() != nil {
-				break
-			}
-			if !de.IsDir() {
-				continue
-			}
-			p, ok := absFile(filepath.Join(stateDir, de.Name(), eventsFileName))
-			if !ok {
-				continue
-			}
-			if _, dup := seen[p]; dup {
-				continue
-			}
-			seen[p] = struct{}{}
-			sources = append(sources, adapter.Source{
-				Tool:  model.ToolCopilot,
-				Class: model.EventLevel,
-				Path:  p,
-				Label: "GitHub Copilot session events: " + p,
-				// Marked as carrying no usage: this surface yields skills and
-				// hooks and never a token, and Copilot's tokens come only from
-				// the OPT-IN OTEL export. Without the mark, an install with the
-				// export switched off would report a token source it does not
-				// have and lose doctor's enablement checklist.
-				Meta: map[string]string{
-					metaKind:            kindEvents,
-					metaSession:         de.Name(),
-					adapter.MetaNoUsage: "session-state",
-				},
+	if dir == "" {
+		return srcs.List, nil
+	}
+	sessions, _ := os.ReadDir(filepath.Join(dir, sessionStateDir))
+	for _, d := range sessions {
+		path := filepath.Join(dir, sessionStateDir, d.Name(), eventsFileName)
+		if d.IsDir() && find.IsFile(path) {
+			srcs.Add(path, "GitHub Copilot session events: "+path, map[string]string{
+				metaKind: kindEvents, metaSession: d.Name(), adapter.MetaNoUsage: sessionStateDir,
 			})
 		}
 	}
-
-	return sources, nil
+	return srcs.List, nil
 }
 
-// absFile resolves path and reports whether it names an existing regular file.
-func absFile(path string) (string, bool) {
+func absolute(path string) string {
 	if abs, err := filepath.Abs(path); err == nil {
-		path = abs
+		return abs
 	}
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() {
-		return "", false
-	}
-	return path, true
+	return path
 }
 
-// kindOf returns the source kind. An empty kind means the OTEL export, which is
-// what every source was before the session-state surfaces existed.
 func kindOf(src adapter.Source) string {
-	if src.Meta != nil {
-		if k := strings.TrimSpace(src.Meta[metaKind]); k != "" {
-			return k
-		}
-	}
-	return kindOTEL
+	return cmp.Or(strings.TrimSpace(src.Meta[metaKind]), kindOTEL)
 }
 
-// Collect parses one OTEL JSONL file, applies cross-record suppression, and
-// returns the surviving usage events. Malformed lines are tolerated; a read
-// that does not complete returns an error and no checkpoint so the next cycle
-// retries.
+func costDBOf(src adapter.Source) string { return strings.TrimSpace(src.Meta[metaCostDB]) }
+
+// Collect reads one file in full.
 func (a Adapter) Collect(ctx context.Context, src adapter.Source) (adapter.Observation, error) {
 	return a.CollectIncremental(ctx, src, nil)
 }
 
-// CollectIncremental dispatches on the source kind and gates every file on
-// size+mtime: unchanged files are not opened at all. A nil cp is a full read.
-func (a Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
+// CollectIncremental skips an unchanged file and reads any other in full: a later
+// record can name the model or the session of an earlier one. The keys come from
+// the records, so known rows collapse. A missing file is not an error.
+func (Adapter) CollectIncremental(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
+	read, state := readExport, ""
 	if kindOf(src) == kindEvents {
-		return collectSessionEvents(ctx, src, cp)
+		read, state = readEvents, eventsState
 	}
-	return collectOTEL(ctx, src, cp)
-}
-
-// collectOTEL reads one OTEL JSONL file. Any change re-parses the whole file —
-// the per-trace fallback model/session context spans all records of a file (a
-// later record may supply the context an earlier usage record needs), so a tail
-// read is not applicable.
-func collectOTEL(ctx context.Context, src adapter.Source, cp *model.SourceCheckpoint) (adapter.Observation, error) {
-	fi, err := os.Stat(src.Path)
-	if err != nil {
-		return adapter.Observation{}, nil // absent/unreadable: nothing to report (opt-in feature)
+	if cp != nil && (state == "" || cp.State == state) && tail.UnchangedPath(cp, src.Path) {
+		return adapter.Observation{}, nil
 	}
-	if cp != nil && cp.Size == fi.Size() && cp.MTimeNS == fi.ModTime().UnixNano() {
-		return adapter.Observation{}, nil // unchanged: skip, keep stored checkpoint
-	}
-
-	f, err := os.Open(src.Path) // O_RDONLY
-	if err != nil {
-		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
-	}
-	defer f.Close()
-	// A rollover can put a new file at this path after the check above.
-	if fi, err = f.Stat(); err != nil {
-		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
-	}
-	newCp := &model.SourceCheckpoint{
-		Tool: model.ToolCopilot, SourcePath: src.Path, Size: fi.Size(), MTimeNS: fi.ModTime().UnixNano(),
-	}
-
-	records, skipped, err := readRecords(f)
-	if err != nil {
-		// Failed or partial read: no checkpoint, so the next cycle retries even
-		// if size+mtime are unchanged. Partial records are dropped too —
-		// cross-record suppression needs the whole file, and an unsuppressed
-		// lower-priority record would mint a distinct dedup key (double count).
-		return adapter.Observation{}, fmt.Errorf("copilot: read %s: %w", src.Path, err)
-	}
-	if len(records) == 0 {
-		return adapter.Observation{Checkpoint: newCp}, skippedError(src.Path, skipped)
-	}
-
-	fallbackTS := fi.ModTime().UTC()
-	traceModels, traceSessions := collectTraceContexts(records)
-	spans := spanIndex(records)
-
-	cands := make([]*candidate, 0, len(records))
-	var activity []model.ActivityEvent
-	for i, rec := range records {
-		if ctx.Err() != nil {
-			// Partial parse: no checkpoint, so the next cycle re-reads in full.
-			return adapter.Observation{
-				Events:   candidatesToEvents(filterEmitted(cands), src.Path),
-				Activity: activity,
-			}, ctx.Err()
+	obs, err := tail.Open("copilot", src.Path, func(f io.ReadSeeker, fi os.FileInfo) (adapter.Observation, error) {
+		obs, skipped, err := read(ctx, src, f, fi.ModTime().UTC())
+		if err != nil {
+			return adapter.Observation{}, err // a part of a file can count a call twice
 		}
-		if c := toCandidate(rec, i, fallbackTS, traceModels, traceSessions); c != nil {
-			cands = append(cands, c)
-			continue // a usage record is never a tool-call span
-		}
-		if a, ok := toolCallActivity(rec, fallbackTS, traceSessions, src.Path); ok {
-			activity = append(activity, a)
-		}
-	}
-
-	emitted, err := dropArchivedRepeats(filterEmitted(cands), src.Path)
-	if err != nil {
-		// Unknown repeats: hold the file back rather than count twice.
-		return adapter.Observation{}, fmt.Errorf("copilot: read archives of %s: %w", src.Path, err)
-	}
-	attributeSubAgentCost(emitted, spans, costDBOf(src))
-	events := candidatesToEvents(emitted, src.Path)
-
-	return adapter.Observation{
-		Events:       events,
-		Activity:     activity,
-		TurnContexts: turnContexts(emitted, events, spans, src.Path),
-		Checkpoint:   newCp,
-	}, skippedError(src.Path, skipped)
-}
-
-// costDBOf returns the session store path recorded on the source, if any.
-func costDBOf(src adapter.Source) string {
-	if src.Meta == nil {
-		return ""
-	}
-	return strings.TrimSpace(src.Meta[metaCostDB])
-}
-
-// spanIndex maps spanId -> record for the SPAN records of one file, which is
-// what the parent walk needs. Only spans have a parent chain; a log or metric
-// record has none and is never a link in one.
-func spanIndex(records []*otelRecord) map[string]*otelRecord {
-	idx := make(map[string]*otelRecord, len(records))
-	for _, rec := range records {
-		if !isSpanRecord(rec) {
-			continue
-		}
-		if id, ok := spanIDFromRecord(rec); ok {
-			idx[id] = rec
-		}
-	}
-	return idx
-}
-
-// maxSpanWalk bounds the parent walk. The chains this reads are two links long
-// (chat -> invoke_agent -> execute_tool); the bound plus the visited set are
-// there so a truncated or self-referential export cannot spin.
-const maxSpanWalk = 8
-
-// ancestorSpan walks up the parentSpanId chain from rec (rec itself first) and
-// returns the first span matching want. A missing parent, a cycle or a chain
-// longer than maxSpanWalk yields nil rather than a guess.
-func ancestorSpan(rec *otelRecord, spans map[string]*otelRecord, want func(*otelRecord, map[string]json.RawMessage) bool) *otelRecord {
-	seen := make(map[string]struct{}, maxSpanWalk)
-	cur := rec
-	for hop := 0; cur != nil && hop <= maxSpanWalk; hop++ {
-		if want(cur, cur.Attributes) {
-			return cur
-		}
-		parent, ok := rawString(cur.ParentSpanID)
-		if !ok {
-			return nil
-		}
-		if _, dup := seen[parent]; dup {
-			return nil
-		}
-		seen[parent] = struct{}{}
-		cur = spans[parent]
-	}
-	return nil
-}
-
-// turnContexts records the SUBAGENT a usage row ran as, along dimension
-// 'agent'. It is the claude-code discipline applied to a span tree: the value
-// comes from an EXACT structural join and never from adjacency.
-//
-// The join is the span's own parent chain, inside one file. Every `chat` span
-// has an `invoke_agent` span as its direct parent (measured: 43 of 43, at zero
-// hops), and that span carries `gen_ai.agent.name` when — and only when — the
-// turn ran as a subagent: the session's own agent is `gen_ai.agent.id =
-// github.copilot.default` with NO name attribute at all, while a subagent turn
-// is `builtin:task` / name `task`. So the emptiness test IS the sentinel test,
-// and there is no list of default-agent ids to keep in step with the vendor.
-// Naming the default would invent an agent and collide with a real subagent of
-// that name — the qwen-code "main" rule.
-//
-// One value per usage row per dimension, which is what usage_turn_context's
-// primary key requires: a span has one parent, so a second value is not
-// reachable rather than merely unlikely.
-func turnContexts(cands []*candidate, events []model.UsageEvent, spans map[string]*otelRecord, path string) []model.TurnContext {
-	if len(cands) != len(events) {
-		return nil // candidatesToEvents is 1:1; a mismatch means the pairing is unsafe
-	}
-	var out []model.TurnContext
-	for i, c := range cands {
-		agent := ancestorSpan(c.rec, spans, isAgentSummarySpan)
-		if agent == nil {
-			continue
-		}
-		name := attrString(agent.Attributes, agentNameAttr)
-		if name == "" {
-			continue // the session's own agent names nothing; storing a sentinel would invent one
-		}
-		out = append(out, model.TurnContext{
-			UsageDedupKey: events[i].DedupKey,
-			Tool:          model.ToolCopilot,
-			Dimension:     model.DimensionAgent,
-			Value:         name,
-			SessionID:     c.sessionID,
-			Model:         c.model,
-			EventTime:     c.eventTime,
-			SourcePath:    path,
-		})
-	}
-	return out
-}
-
-// otelRecord is the typed decode of one OTEL JSONL line. Every field stays raw
-// JSON, decoded lazily only where read, so loosely-typed exporters (numeric
-// strings, unexpected shapes in unread fields) never fail a line — matching
-// the tolerance of the previous generic-map decode at a fraction of the
-// allocations.
-type otelRecord struct {
-	Type         json.RawMessage            `json:"type"`
-	Name         json.RawMessage            `json:"name"`
-	Kind         json.RawMessage            `json:"kind"`
-	TraceID      json.RawMessage            `json:"traceId"`
-	SpanID       json.RawMessage            `json:"spanId"`
-	ParentSpanID json.RawMessage            `json:"parentSpanId"`
-	SpanContext  *spanContextObj            `json:"spanContext"`
-	StartTime    json.RawMessage            `json:"startTime"`
-	EndTime      json.RawMessage            `json:"endTime"`
-	Duration     json.RawMessage            `json:"duration"`
-	HrTime       json.RawMessage            `json:"hrTime"`
-	HrTimeAlt    json.RawMessage            `json:"_hrTime"`
-	Time         json.RawMessage            `json:"time"`
-	Timestamp    json.RawMessage            `json:"timestamp"`
-	ObservedTS   json.RawMessage            `json:"observedTimestamp"`
-	TimeUnixNano json.RawMessage            `json:"timeUnixNano"`
-	Body         json.RawMessage            `json:"body"`
-	BodyAlt      json.RawMessage            `json:"_body"`
-	Attributes   map[string]json.RawMessage `json:"attributes"`
-
-	// ts/hasTS are resolved once at read time; stamp is the content-derived
-	// dedup stamp, computed only for timestamp-less records.
-	ts    time.Time
-	hasTS bool
-	stamp string
-}
-
-type spanContextObj struct {
-	TraceID json.RawMessage `json:"traceId"`
-	SpanID  json.RawMessage `json:"spanId"`
-}
-
-// readRecords streams one export line by line into typed records, keeping only
-// lines that contain the "attributes" marker and decode as JSON objects. skipped
-// counts the oversized lines. A non-nil error means the read did not
-// complete; the caller must not checkpoint the file.
-func readRecords(r io.Reader) (out []*otelRecord, skipped int, err error) {
-	skipped, err = eachLine(r, func(line []byte) error {
-		if !bytes.Contains(line, []byte(attrMarker)) {
-			return nil
-		}
-		rec := &otelRecord{}
-		if err := json.Unmarshal(line, rec); err != nil {
-			return nil
-		}
-		rec.ts, rec.hasTS = timestampFromRecord(rec)
-		if !rec.hasTS {
-			rec.stamp = contentStamp(line)
-		}
-		out = append(out, rec)
-		return nil
+		obs.Checkpoint = tail.Checkpoint(model.ToolCopilot, src.Path, fi, 0, state)
+		return obs, skipped
 	})
-	return out, skipped, err
+	if errors.Is(err, fs.ErrNotExist) || state != "" && errors.Is(err, fs.ErrPermission) {
+		return adapter.Observation{}, nil
+	}
+	return obs, err
 }
 
-// maxLineBytes bounds the memory for one line of an export or an events file.
-const maxLineBytes = 16 * 1024 * 1024
-
-// eachLine calls visit for each line of r, without its line end. The line is
-// only valid during the call. A line above maxLineBytes is dropped and counted,
-// so it does not hide the lines after it.
-func eachLine(r io.Reader, visit func(line []byte) error) (skipped int, err error) {
-	br := bufio.NewReaderSize(r, 64*1024)
-	var line []byte
-	tooLong := false
-	for {
-		part, err := br.ReadSlice('\n')
-		if tooLong = tooLong || len(line)+len(part) > maxLineBytes; !tooLong {
-			line = append(line, part...)
+// eachLine calls visit for each line. A line that is too long does not hide the
+// others: skipped reports it, and err only an incomplete read.
+func eachLine(ctx context.Context, path string, r io.Reader, visit func(line []byte)) (skipped, err error) {
+	lines := tail.New(r, 0, maxLineBytes)
+	defer lines.Close()
+	long := 0
+	for lines.Next(ctx) {
+		if lines.Long {
+			long++
+		} else if len(lines.Raw) > 0 {
+			visit(lines.Raw)
 		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if err != nil && err != io.EOF {
-			return skipped, err
-		}
-		if tooLong {
-			skipped++
-		} else if body := bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r")); len(body) > 0 {
-			if err := visit(body); err != nil {
-				return skipped, err
-			}
-		}
-		if err == io.EOF {
-			return skipped, nil
-		}
-		line, tooLong = line[:0], false
 	}
+	if long > 0 {
+		skipped = fmt.Errorf("copilot: skipped %d oversized record(s) in %s", long, path)
+	}
+	if err = cmp.Or(lines.Err(), ctx.Err()); err != nil {
+		err = fmt.Errorf("copilot: read %s: %w", path, err)
+	}
+	return skipped, err
 }
 
-// skippedError reports dropped lines. The read itself completed, so the caller
-// still returns its rows and its checkpoint.
-func skippedError(path string, skipped int) error {
-	if skipped == 0 {
-		return nil
-	}
-	return fmt.Errorf("copilot: skipped %d oversized record(s) in %s", skipped, path)
+// eventNames gives the member of data that names the skill or the hook. The CLI
+// writes the short form skill.invoked_ref for a repeated invocation. A hook
+// counts when it starts, because it can fail to end.
+var eventNames = map[string]struct {
+	kind   model.ActivityKind
+	member string
+}{
+	"skill.invoked":     {model.ActivitySkill, "name"},
+	"skill.invoked_ref": {model.ActivitySkill, "name"},
+	"hook.start":        {model.ActivityHook, "hookType"},
 }
 
-// traceContext accumulates fallback model/session for records sharing a traceId.
-type traceContext struct {
-	model           string
-	sessionID       string
-	sessionPriority int
+// readEvents reads the skills and hooks of one session. The other records hold
+// prompts and commands, so they are not even parsed.
+func readEvents(ctx context.Context, src adapter.Source, r io.Reader, mtime time.Time) (obs adapter.Observation, skipped, err error) {
+	session := cmp.Or(strings.TrimSpace(src.Meta[metaSession]), filepath.Base(filepath.Dir(src.Path)))
+	var line, data jscan.Object
+	var started time.Time
+	skipped, err = eachLine(ctx, src.Path, r, func(raw []byte) {
+		if typ, ok := bytes.CutPrefix(raw, []byte(`{"type":"`)); ok && !bytes.HasPrefix(typ, []byte("skill.invoked")) &&
+			!bytes.HasPrefix(typ, []byte("hook.start")) && !bytes.HasPrefix(typ, []byte("session.start")) {
+			return
+		}
+		if !line.Parse(raw) {
+			return
+		}
+		typ, id, at := line.Str("type"), strings.TrimSpace(line.Str("id")), jscan.ParseTime(line.Str("timestamp"))
+		if line.Bad != "" {
+			return
+		}
+		// A fork copies the records of its parent behind its own session.start.
+		if typ == "session.start" && started.IsZero() {
+			started = at
+		}
+		if at.IsZero() {
+			at = mtime
+		}
+		line.Obj("data", &data)
+		event := eventNames[typ]
+		name := strings.TrimSpace(data.Get(event.member).Text())
+		if id == "" || name == "" || at.Before(started) {
+			return
+		}
+		obs.Activity = append(obs.Activity, model.ActivityEvent{
+			Tool: model.ToolCopilot, Kind: event.kind, Name: name, SessionID: session, EventTime: at, CallsInTurn: 1,
+			SourcePath: src.Path, DedupKey: model.ToolCopilot + "|" + string(event.kind) + "|" + session + ":" + id,
+		})
+	})
+	return obs, skipped, err
 }
 
-// collectTraceContexts builds per-trace fallback model and session, mirroring
-// ccusage: first non-empty model wins; highest-priority session wins.
-func collectTraceContexts(records []*otelRecord) (map[string]string, map[string]string) {
-	ctxs := make(map[string]*traceContext)
-	for _, rec := range records {
-		trace, ok := traceIDFromRecord(rec)
-		if !ok {
-			continue
-		}
-		if rec.Attributes == nil {
-			continue
-		}
-		tc := ctxs[trace]
-		if tc == nil {
-			tc = &traceContext{}
-			ctxs[trace] = tc
-		}
-		if tc.model == "" {
-			tc.model = firstNonEmptyAttr(rec.Attributes, modelAttrs)
-		}
-		if sid, prio, ok := bestSessionAttr(rec.Attributes); ok && prio > tc.sessionPriority {
-			tc.sessionID = sid
-			tc.sessionPriority = prio
-		}
+// microUSDFromNanoAIU cuts the fraction, so that a sum never exceeds the total of
+// the vendor.
+func microUSDFromNanoAIU(nano int64) int64 { return max(nano, 0) / nanoAIUPerMicroUSD }
+
+// loadSubAgentCosts sums the cost of the sub-agent calls by the tool call that
+// started them. The rows of other calls name nothing that the export also names.
+func loadSubAgentCosts(path string) (map[string]int64, error) {
+	db, err := rodb.Open(path)
+	if err != nil {
+		return nil, err
 	}
-	models := make(map[string]string, len(ctxs))
-	sessions := make(map[string]string, len(ctxs))
-	for trace, tc := range ctxs {
-		models[trace] = tc.model
-		sessions[trace] = tc.sessionID
+	defer db.Close()
+	rows, err := db.Query(`SELECT parent_tool_call_id, SUM(total_nano_aiu) FROM assistant_usage_events
+		WHERE TRIM(parent_tool_call_id) <> '' AND total_nano_aiu > 0 GROUP BY parent_tool_call_id`)
+	if err != nil {
+		return nil, err
 	}
-	return models, sessions
+	defer rows.Close()
+	costs := make(map[string]int64)
+	for rows.Next() {
+		var id string
+		var nano int64
+		if err := rows.Scan(&id, &nano); err != nil {
+			return nil, err
+		}
+		costs[id] = nano
+	}
+	return costs, rows.Err()
 }
 
-// candidate is a parsed usage record awaiting suppression and conversion.
-type candidate struct {
-	rec        *otelRecord
-	source     recordSource
-	traceID    string
-	hasTrace   bool
-	responseID string
-	model      string
-	sessionID  string
-	eventTime  time.Time
-
-	input, output, cacheCreation, cacheRead, reasoning int64
-	total                                              int64
-
-	// nanoAiu is the VENDOR's own valuation of this call in nano-AI-units, from
-	// the span's github.copilot.nano_aiu, or filled in from the session store
-	// for the subagent calls OTEL leaves without one. 0 means unvalued, which is
-	// unpriced and never free. See cost.go.
-	nanoAiu int64
-
-	dedupKey string
-	raw      string
-	emit     bool
+// archiveOf returns the export that path can be an archive of, and its number, or
+// 0. A full export is renamed to <stem>.<n>.<ext>, or to <stem>.<n> without an
+// extension. The number proves nothing: otel-1.0.129.jsonl also has one.
+func archiveOf(path string) (string, uint64) {
+	number := func(ext string) uint64 {
+		n, err := strconv.ParseUint(strings.TrimPrefix(ext, "."), 10, 63)
+		if err != nil {
+			return 0
+		}
+		return n
+	}
+	ext := filepath.Ext(path)
+	stem := strings.TrimSuffix(path, ext)
+	if n := number(ext); n > 0 {
+		return stem, n
+	}
+	num := filepath.Ext(stem)
+	return strings.TrimSuffix(stem, num) + ext, number(num)
 }
 
-// toCandidate classifies a record and maps its token attributes. Records that
-// match no known shape, or that carry no tokens, are dropped (nil).
-func toCandidate(rec *otelRecord, index int, fallbackTS time.Time, traceModels, traceSessions map[string]string) *candidate {
-	attrs := rec.Attributes
-	if attrs == nil {
-		return nil
-	}
-
-	var source recordSource
-	switch {
-	case isChatSpan(rec, attrs):
-		source = srcChatSpan
-	case isInferenceLog(rec, attrs):
-		source = srcInferenceLog
-	case isAgentTurnLog(rec, attrs):
-		source = srcAgentTurnLog
-	case isAgentSummarySpan(rec, attrs):
-		source = srcAgentSummarySpan
-	default:
-		return nil
-	}
-
-	input := attrNumber(attrs, "gen_ai.usage.input_tokens")
-	output := attrNumber(attrs, "gen_ai.usage.output_tokens")
-	cacheRead := attrNumber(attrs, "gen_ai.usage.cache_read.input_tokens")
-	cacheCreation := attrNumberFirst(attrs,
-		"gen_ai.usage.cache_write.input_tokens",
-		"gen_ai.usage.cache_creation.input_tokens")
-	reasoning := attrNumberFirst(attrs,
-		"gen_ai.usage.reasoning.output_tokens",
-		"gen_ai.usage.reasoning_tokens")
-	totalAttr := attrNumberFirst(attrs,
-		"gen_ai.usage.total_tokens",
-		"gen_ai.usage.total.token_count")
-
-	// Cache-read is a subset of input; never double-count it.
-	if cacheRead > input {
-		input = 0
-	} else {
-		input -= cacheRead
-	}
-	// Cache-write is a subset of input too. The vendor's own price rows prove it:
-	// input 4 + cache_read 1,739 + cache_write 3,379 = input_tokens 5,122. Only an
-	// exporter whose own total has room for the cache writes beside the input
-	// keeps its split.
-	if cacheCreation <= input && (totalAttr <= 0 || input+cacheRead+cacheCreation+output > totalAttr) {
-		input -= cacheCreation
-	}
-
-	// Reconcile against the provider total. extra == reasoning per spec; the
-	// fallback may fill output or grow reasoning, never shrink known parts.
-	output, reasoning = tokenutil.ApplyTotalFallback(input, output, cacheCreation, cacheRead, reasoning, totalAttr)
-
-	// Authoritative total: gen_ai.usage.total_tokens when the exporter reported
-	// one. Otherwise use the component total, excluding reasoning because it is
-	// already inside output_tokens. Copilot 1.0.82 live OTEL proves this directly:
-	// input 15,987 + output 77 = response total 16,064 while reasoning is 64.
-	// After splitting cache-read out of input, the same total is
-	// 10,099 + 5,888 + 77. Adding reasoning again would overstate the call.
-	total := totalAttr
-	if total <= 0 {
-		total = input + output + cacheCreation + cacheRead
-	}
-	if total == 0 {
-		return nil
-	}
-
-	trace, hasTrace := traceIDFromRecord(rec)
-	responseID := attrString(attrs, "gen_ai.response.id")
-
-	mdl := firstNonEmptyAttr(attrs, modelAttrs)
-	if mdl == "" && hasTrace {
-		mdl = traceModels[trace]
-	}
-	if mdl == "" {
-		mdl = "unknown"
-	}
-
-	session := sessionFor(attrs, trace, hasTrace, traceSessions)
-
-	ts, hasTS := rec.ts, rec.hasTS
-	if !hasTS {
-		ts = fallbackTS
-	}
-
-	dedup := dedupKeyForRecord(source, rec, attrs, trace, hasTrace, session, ts, hasTS, index)
-
-	return &candidate{
-		rec:           rec,
-		source:        source,
-		traceID:       trace,
-		hasTrace:      hasTrace,
-		responseID:    responseID,
-		model:         mdl,
-		sessionID:     session,
-		eventTime:     ts,
-		input:         input,
-		output:        output,
-		cacheCreation: cacheCreation,
-		cacheRead:     cacheRead,
-		reasoning:     reasoning,
-		total:         total,
-		nanoAiu:       attrNumber(attrs, nanoAIUAttr),
-		dedupKey:      dedup,
-		raw:           rawAudit(rec, attrs),
-	}
-}
-
-// filterEmitted marks survivors of cross-record suppression and returns them in
-// original order. Suppression follows the priority chain: ChatSpan always wins;
-// each lower source is dropped if a higher-priority source shares its trace or
-// response id.
-func filterEmitted(cands []*candidate) []*candidate {
-	chatTraces := traceSet(cands, srcChatSpan)
-	infTraces := traceSet(cands, srcInferenceLog)
-	turnTraces := traceSet(cands, srcAgentTurnLog)
-	chatResp := respSet(cands, srcChatSpan)
-	infResp := respSet(cands, srcInferenceLog)
-	turnResp := respSet(cands, srcAgentTurnLog)
-
-	traceHit := func(c *candidate, set map[string]struct{}) bool {
-		if !c.hasTrace {
-			return false
-		}
-		_, ok := set[c.traceID]
-		return ok
-	}
-	respHit := func(c *candidate, set map[string]struct{}) bool {
-		if c.responseID == "" {
-			return false
-		}
-		_, ok := set[c.responseID]
-		return ok
-	}
-
-	var out []*candidate
-	for _, c := range cands {
-		switch c.source {
-		case srcChatSpan:
-			c.emit = true
-		case srcInferenceLog:
-			c.emit = !traceHit(c, chatTraces) && !respHit(c, chatResp)
-		case srcAgentTurnLog:
-			c.emit = !traceHit(c, chatTraces) && !traceHit(c, infTraces) &&
-				!respHit(c, chatResp) && !respHit(c, infResp)
-		case srcAgentSummarySpan:
-			c.emit = !traceHit(c, chatTraces) && !traceHit(c, infTraces) && !traceHit(c, turnTraces) &&
-				!respHit(c, chatResp) && !respHit(c, infResp) && !respHit(c, turnResp)
-		}
-		if c.emit {
-			out = append(out, c)
+// archives lists the archives beside an export, the oldest first.
+func archives(export string) (out []string) {
+	dir := filepath.Dir(export)
+	entries, _ := os.ReadDir(dir)
+	for _, d := range entries {
+		path := filepath.Join(dir, d.Name())
+		if of, n := archiveOf(path); n > 0 && of == filepath.Clean(export) && adapter.WalkEntryIsFile(d, path) {
+			out = append(out, path)
 		}
 	}
+	slices.SortFunc(out, func(a, b string) int {
+		_, x := archiveOf(a)
+		_, y := archiveOf(b)
+		return cmp.Compare(x, y)
+	})
 	return out
 }
 
-func traceSet(cands []*candidate, src recordSource) map[string]struct{} {
-	set := make(map[string]struct{})
-	for _, c := range cands {
-		if c.source == src && c.hasTrace {
-			set[c.traceID] = struct{}{}
-		}
-	}
-	return set
-}
-
-func respSet(cands []*candidate, src recordSource) map[string]struct{} {
-	set := make(map[string]struct{})
-	for _, c := range cands {
-		if c.source == src && c.responseID != "" {
-			set[c.responseID] = struct{}{}
-		}
-	}
-	return set
-}
-
-// candidatesToEvents converts emitted candidates to immutable usage events.
-func candidatesToEvents(cands []*candidate, path string) []model.UsageEvent {
-	if len(cands) == 0 {
-		return nil
-	}
-	evs := make([]model.UsageEvent, 0, len(cands))
-	for _, c := range cands {
-		ev := model.UsageEvent{
-			Tool:                model.ToolCopilot,
-			Model:               c.model,
-			Provider:            model.ProviderGitHub,
-			SessionID:           c.sessionID,
-			Project:             "",
-			EventTime:           c.eventTime,
-			InputTokens:         c.input,
-			OutputTokens:        c.output,
-			CacheCreationTokens: c.cacheCreation,
-			CacheReadTokens:     c.cacheRead,
-			ReasoningTokens:     c.reasoning,
-			TotalTokens:         c.total,
-			RequestID:           c.responseID,
-			SourcePath:          path,
-			DedupKey:            model.ToolCopilot + "|" + c.dedupKey,
-			Kind:                model.KindUsage,
-			Raw:                 c.raw,
-		}
-		// A vendor-valued call is stamped with the vendor's number and never
-		// goes near the LiteLLM ladder. A call nothing valued stays UNPRICED —
-		// CostMicroUSD nil — because a stamped 0 in an append-only ledger claims
-		// the request was free and can never be corrected in place.
-		if micro := microUSDFromNanoAIU(c.nanoAiu); micro > 0 {
-			ev.SetCost(micro, PriceSourceAIU)
-		}
-		evs = append(evs, ev)
-	}
-	return evs
-}
-
-// dedupKeyForRecord builds the per-record key string (without the tool prefix).
-// Timestamp-less records (hasTS false) get a content-derived stamp instead of
-// ts: ts is then the file mtime, which advances on every append and would mint
-// a fresh key per poll — an unbounded recount.
-func dedupKeyForRecord(source recordSource, rec *otelRecord, attrs map[string]json.RawMessage, trace string, hasTrace bool, session string, ts time.Time, hasTS bool, index int) string {
-	span, hasSpan := spanIDFromRecord(rec)
-	stamp := strconv.FormatInt(ts.UnixMilli(), 10)
-	if !hasTS {
-		stamp = rec.stamp
-	}
-	switch source {
-	case srcChatSpan, srcAgentSummarySpan:
-		if hasTrace && hasSpan {
-			return trace + ":" + span
-		}
-		return "span:" + session + ":" + stamp + ":" + strconv.Itoa(index)
-	case srcInferenceLog:
-		if hasTrace && hasSpan {
-			return "log:" + trace + ":" + span
-		}
-		return "log:" + session + ":" + stamp + ":" + strconv.Itoa(index)
-	default: // srcAgentTurnLog
-		turnIdx := ""
-		if v, ok := numberValueRaw(attrs["turn.index"]); ok {
-			turnIdx = strconv.FormatInt(v, 10)
-		} else if v, ok := numberValueRaw(attrs["copilot_chat.turn.index"]); ok {
-			turnIdx = strconv.FormatInt(v, 10)
-		} else {
-			turnIdx = "idx-" + strconv.Itoa(index)
-		}
-		if hasTrace {
-			return "agent-turn:" + trace + ":" + turnIdx
-		}
-		return "agent-turn:" + session + ":" + turnIdx + ":" + strconv.Itoa(index)
-	}
-}
-
-// contentStamp hashes the record's own content — never the file mtime — so a
-// timestamp-less record keeps a stable dedup key across polls. The line is
-// round-tripped through the generic map decode and json.Marshal (sorted keys)
-// to stay byte-identical with the stamps of previously stored dedup keys; a
-// direct hash of the raw line would re-key (and re-count) history.
-func contentStamp(line []byte) string {
-	var v map[string]any
-	if err := json.Unmarshal(line, &v); err != nil {
-		return "unhashable"
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return "unhashable"
-	}
-	sum := sha1.Sum(b)
-	return fmt.Sprintf("c%x", sum[:8])
-}
-
-// --- record-shape detection (mirrors ccusage parser.rs) ---
-
-func isSpanRecord(rec *otelRecord) bool {
-	if t, ok := rawString(rec.Type); ok {
-		return t == "span"
-	}
-	if _, ok := rawString(rec.Name); !ok {
-		return false
-	}
-	if _, ok := rawString(rec.SpanID); ok {
-		return true
-	}
-	if _, ok := rawString(rec.TraceID); ok {
-		return true
-	}
-	// Presence checks: a present-but-null field still counts, matching the
-	// previous generic-map decode.
-	return len(rec.StartTime) > 0 || len(rec.EndTime) > 0 || len(rec.Duration) > 0 || len(rec.Kind) > 0
-}
-
-func isChatSpan(rec *otelRecord, attrs map[string]json.RawMessage) bool {
-	if !isSpanRecord(rec) {
-		return false
-	}
-	if attrString(attrs, "gen_ai.operation.name") == "chat" {
-		return true
-	}
-	if name, ok := rawString(rec.Name); ok && strings.HasPrefix(name, "chat ") {
-		return true
-	}
-	return false
-}
-
-func isAgentSummarySpan(rec *otelRecord, attrs map[string]json.RawMessage) bool {
-	if !isSpanRecord(rec) {
-		return false
-	}
-	if attrString(attrs, "gen_ai.operation.name") == "invoke_agent" {
-		return true
-	}
-	if name, ok := rawString(rec.Name); ok && strings.HasPrefix(name, "invoke_agent ") {
-		return true
-	}
-	return false
-}
-
-func isInferenceLog(rec *otelRecord, attrs map[string]json.RawMessage) bool {
-	if isSpanRecord(rec) {
-		return false
-	}
-	if attrString(attrs, "event.name") == "gen_ai.client.inference.operation.details" {
-		return true
-	}
-	if body, ok := recordBody(rec); ok && strings.HasPrefix(body, "GenAI inference:") {
-		return true
-	}
-	return false
-}
-
-func isAgentTurnLog(rec *otelRecord, attrs map[string]json.RawMessage) bool {
-	if isSpanRecord(rec) {
-		return false
-	}
-	if attrString(attrs, "event.name") == "copilot_chat.agent.turn" {
-		return true
-	}
-	if body, ok := recordBody(rec); ok && strings.HasPrefix(body, "copilot_chat.agent.turn") {
-		return true
-	}
-	return false
-}
-
-// --- field extraction helpers ---
-
-func traceIDFromRecord(rec *otelRecord) (string, bool) {
-	if v, ok := rawString(rec.TraceID); ok {
-		return v, true
-	}
-	if rec.SpanContext != nil {
-		return rawString(rec.SpanContext.TraceID)
-	}
-	return "", false
-}
-
-func spanIDFromRecord(rec *otelRecord) (string, bool) {
-	if v, ok := rawString(rec.SpanID); ok {
-		return v, true
-	}
-	if rec.SpanContext != nil {
-		return rawString(rec.SpanContext.SpanID)
-	}
-	return "", false
-}
-
-func recordBody(rec *otelRecord) (string, bool) {
-	if v, ok := rawString(rec.Body); ok {
-		return v, true
-	}
-	return rawString(rec.BodyAlt)
-}
-
-// rawString decodes a raw JSON value as a trimmed non-empty string, else
-// ok=false.
-func rawString(raw json.RawMessage) (string, bool) {
-	if len(raw) == 0 {
-		return "", false
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", false
-	}
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", false
-	}
-	return s, true
-}
-
-// numberValue parses a non-negative integer from a JSON number or numeric
-// string. encoding/json decodes numbers as float64; numeric strings are also
-// accepted (OTEL exporters sometimes stringify values). Floats at or above
-// MaxInt64 are rejected: Go's out-of-range conversion is implementation-
-// specific (MinInt64 on amd64).
-func numberValue(v any) (int64, bool) {
-	switch n := v.(type) {
-	case float64:
-		if math.IsNaN(n) || n < 0 || n >= math.MaxInt64 {
-			return 0, false
-		}
-		return int64(n), true
-	case json.Number:
-		if i, err := n.Int64(); err == nil {
-			if i < 0 {
-				return 0, false
+// earlierFiles lists the files of an export that were full before path, the newest
+// first.
+func earlierFiles(path string) []string {
+	out := archives(path)
+	if export, n := archiveOf(path); n > 0 {
+		for _, file := range archives(export) {
+			if _, m := archiveOf(file); m < n {
+				out = append(out, file)
 			}
-			return i, true
-		}
-		if f, err := n.Float64(); err == nil && f >= 0 && f < math.MaxInt64 {
-			return int64(f), true
-		}
-		return 0, false
-	case string:
-		s := strings.TrimSpace(n)
-		if s == "" {
-			return 0, false
-		}
-		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
-			if i < 0 {
-				return 0, false
-			}
-			return i, true
-		}
-		return 0, false
-	default:
-		return 0, false
-	}
-}
-
-// numberValueRaw decodes a raw JSON value (number or numeric string) through
-// the same range rules as numberValue.
-func numberValueRaw(raw json.RawMessage) (int64, bool) {
-	if len(raw) == 0 {
-		return 0, false
-	}
-	var num json.Number
-	if err := json.Unmarshal(raw, &num); err == nil {
-		return numberValue(num)
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return numberValue(s)
-	}
-	return 0, false
-}
-
-func attrString(attrs map[string]json.RawMessage, key string) string {
-	s, _ := rawString(attrs[key])
-	return s
-}
-
-// attrNumber returns the attribute's integer value, defaulting to 0.
-func attrNumber(attrs map[string]json.RawMessage, key string) int64 {
-	if v, ok := numberValueRaw(attrs[key]); ok {
-		return v
-	}
-	return 0
-}
-
-// attrNumberFirst returns the first key whose value parses to > 0, else 0.
-func attrNumberFirst(attrs map[string]json.RawMessage, keys ...string) int64 {
-	for _, k := range keys {
-		if v, ok := numberValueRaw(attrs[k]); ok && v > 0 {
-			return v
 		}
 	}
-	return 0
+	slices.Reverse(out)
+	return out
 }
 
-func firstNonEmptyAttr(attrs map[string]json.RawMessage, keys []string) string {
-	for _, k := range keys {
-		if s := attrString(attrs, k); s != "" {
+// The shapes of a record that matter. One model call can have a record of each of
+// the first four, and the first that exists counts.
+const (
+	chatSpan = iota
+	inferenceLog
+	turnLog
+	agentSpan
+	callSpan
+	other
+)
+
+// shapes tells them apart: a span by its operation or its name, a log by its
+// event name or its body. A metric is no shape. It repeats a running count at each
+// interval, so its data points are not calls.
+var shapes = [other]struct {
+	span       bool
+	op, prefix string
+}{
+	chatSpan:     {true, "chat", "chat "},
+	inferenceLog: {false, "gen_ai.client.inference.operation.details", "GenAI inference:"},
+	turnLog:      {false, "copilot_chat.agent.turn", "copilot_chat.agent.turn"},
+	agentSpan:    {true, "invoke_agent", "invoke_agent "},
+	callSpan:     {true, "execute_tool", "execute_tool "},
+}
+
+const nanoAIUAttr = "github.copilot.nano_aiu"
+
+// rawAttrKeys is the complete list of attributes that UsageEvent.Raw keeps. An
+// exporter can write prompts under any other key. The order is that of the audit.
+var rawAttrKeys = []string{
+	"copilot_chat.chat_session_id",
+	"copilot_chat.session_id",
+	"copilot_chat.turn.index",
+	"event.name",
+	"gen_ai.conversation.id",
+	"gen_ai.operation.name",
+	"gen_ai.provider.name",
+	"gen_ai.request.model",
+	"gen_ai.response.id",
+	"gen_ai.response.model",
+	"gen_ai.system",
+	"gen_ai.usage.cache_creation.input_tokens",
+	"gen_ai.usage.cache_read.input_tokens",
+	"gen_ai.usage.cache_write.input_tokens",
+	"gen_ai.usage.input_tokens",
+	"gen_ai.usage.output_tokens",
+	"gen_ai.usage.reasoning.output_tokens",
+	"gen_ai.usage.reasoning_tokens",
+	"gen_ai.usage.total.token_count",
+	"gen_ai.usage.total_tokens",
+	"github.copilot.interaction_id",
+	nanoAIUAttr,
+	"session.id",
+	"turn.index",
+}
+
+// sessionAttrs is in order of preference. The first four are equally good for the
+// session of a trace, and the first record that has one of them sets it.
+var sessionAttrs = []string{
+	"gen_ai.conversation.id", "copilot_chat.session_id", "copilot_chat.chat_session_id", "session.id",
+	"github.copilot.interaction_id", "gen_ai.response.id",
+}
+
+// record is what the ledger can need of one export record.
+type record struct {
+	is                  [other]bool // by shape
+	shape, index        int
+	trace, span, parent string
+	model, session      string
+	at                  time.Time // zero if the record has no time
+	event               model.UsageEvent
+	nano                int64
+	stamp               string // hash of a record that has neither ids nor a time
+	turn                string
+	agent, tool, call   string
+}
+
+// export reads one file. Its objects are reused, so a metric allocates nothing
+// that stays.
+type export struct {
+	line, attrs, context jscan.Object
+
+	count  int
+	usage  []*record
+	tools  []*record
+	spans  map[string]*record
+	traces map[string]*trace
+}
+
+// trace holds what the records of one trace say for those that say nothing.
+type trace struct {
+	model, session string
+	rank           int
+}
+
+func (x *export) attr(keys ...string) string {
+	for _, key := range keys {
+		if s := text(x.attrs.Get(key)); s != "" {
 			return s
 		}
 	}
 	return ""
 }
 
-// sessionFor resolves a record's session: its own highest-priority session
-// attribute, else the per-trace fallback, else the trace id itself. Usage and
-// activity rows share it so both ledgers place a call and its conversation
-// under the same session id.
-func sessionFor(attrs map[string]json.RawMessage, trace string, hasTrace bool, traceSessions map[string]string) string {
-	session := ""
-	if sid, _, ok := bestSessionAttr(attrs); ok {
-		session = sid
-	}
-	if session == "" && hasTrace {
-		session = traceSessions[trace]
-	}
-	if session == "" {
-		session = trace
-	}
-	if session == "" {
-		session = "unknown-session"
-	}
-	return session
-}
-
-// bestSessionAttr returns the highest-priority present session attribute.
-func bestSessionAttr(attrs map[string]json.RawMessage) (string, int, bool) {
-	best := ""
-	bestPrio := -1
-	for _, sa := range sessionAttrs {
-		if s := attrString(attrs, sa.key); s != "" && sa.priority > bestPrio {
-			best = s
-			bestPrio = sa.priority
+// counter returns the first positive count.
+func (x *export) counter(keys ...string) int64 {
+	for _, key := range keys {
+		if n, ok := number(x.attrs.Get(key)); ok && n > 0 {
+			return n
 		}
 	}
-	if bestPrio < 0 {
-		return "", 0, false
-	}
-	return best, bestPrio, true
+	return 0
 }
 
-// --- timestamp heuristics (mirrors ccusage parser.rs) ---
+func text(v jscan.Value) string { return strings.TrimSpace(v.Text()) }
 
-func timestampFromRecord(rec *otelRecord) (time.Time, bool) {
-	for _, raw := range []json.RawMessage{rec.EndTime, rec.StartTime, rec.HrTime, rec.HrTimeAlt, rec.Time} {
-		if t, ok := timestampFromParts(raw); ok {
-			return t, true
+func number(v jscan.Value) (int64, bool) {
+	if len(v) == 0 {
+		return 0, false
+	}
+	n, ok := v.Loose()
+	return max(n, 0), ok && n >= 0
+}
+
+// numberValue is number for a decoded value.
+func numberValue(v any) (int64, bool) { return number(jscan.Value(fmt.Sprint(v))) }
+
+// read adds one line.
+func (x *export) read(raw []byte) {
+	if !bytes.Contains(raw, []byte(`"attributes"`)) || !x.line.Parse(raw) {
+		return
+	}
+	hasAttrs, _ := x.line.Obj("attributes", &x.attrs), x.line.Obj("spanContext", &x.context)
+	if x.line.Bad != "" {
+		return
+	}
+	x.count++
+	typ, name := text(x.line.Get("type")), text(x.line.Get("name"))
+	r := record{index: x.count - 1, shape: other}
+	r.trace = cmp.Or(text(x.line.Get("traceId")), text(x.context.Get("traceId")))
+	isSpan := typ == "span" || typ == "" && name != "" && (text(x.line.Get("spanId")) != "" || text(x.line.Get("traceId")) != "" ||
+		x.line.Get("startTime") != nil || x.line.Get("endTime") != nil || x.line.Get("duration") != nil || x.line.Get("kind") != nil)
+	if !isSpan && !hasAttrs {
+		return
+	}
+	r.span = cmp.Or(text(x.line.Get("spanId")), text(x.context.Get("spanId")))
+	r.parent = text(x.line.Get("parentSpanId"))
+	op, label := x.attr("event.name"), cmp.Or(text(x.line.Get("body")), text(x.line.Get("_body")))
+	if isSpan {
+		op, label = x.attr("gen_ai.operation.name"), name
+		if r.span != "" {
+			x.spans[r.span] = &r
 		}
 	}
-	for _, raw := range []json.RawMessage{rec.Timestamp, rec.ObservedTS} {
-		if t, ok := timestampFromScalar(raw); ok {
-			return t, true
+	for i := callSpan; i >= chatSpan; i-- {
+		s := shapes[i]
+		if r.is[i] = s.span == isSpan && (op == s.op || strings.HasPrefix(label, s.prefix)); r.is[i] {
+			r.shape = i
 		}
 	}
-	if t, ok := timestampFromUnixNanos(rec.TimeUnixNano); ok {
-		return t, true
+	r.agent, r.call = x.attr("gen_ai.agent.name"), x.attr("gen_ai.tool.call.id")
+	r.model = x.attr("gen_ai.response.model", "gen_ai.request.model")
+	rank := 0
+	for i, key := range sessionAttrs {
+		if r.session = x.attr(key); r.session != "" {
+			rank = min(len(sessionAttrs)-i, 3)
+			break
+		}
 	}
-	return time.Time{}, false
-}
-
-// timestampFromParts reads an OTEL hrTime [seconds, nanos] pair -> ms.
-func timestampFromParts(raw json.RawMessage) (time.Time, bool) {
-	if len(raw) == 0 {
-		return time.Time{}, false
+	if hasAttrs && r.trace != "" {
+		t := x.traces[r.trace]
+		if t == nil {
+			t = &trace{}
+			x.traces[r.trace] = t
+		}
+		t.model = cmp.Or(t.model, r.model)
+		if rank > t.rank {
+			t.session, t.rank = r.session, rank
+		}
 	}
-	var arr []json.RawMessage
-	if err := json.Unmarshal(raw, &arr); err != nil || len(arr) < 2 {
-		return time.Time{}, false
-	}
-	sec, ok := numberValueRaw(arr[0])
-	if !ok {
-		return time.Time{}, false
-	}
-	nanos, ok := numberValueRaw(arr[1])
-	if !ok {
-		return time.Time{}, false
-	}
-	millis := sec*1000 + nanos/1_000_000
-	return time.UnixMilli(millis).UTC(), true
-}
-
-// timestampFromScalar interprets a single numeric timestamp whose unit is
-// inferred from magnitude (ns/us/ms/s), matching ccusage.
-func timestampFromScalar(rawJSON json.RawMessage) (time.Time, bool) {
-	raw, ok := numberValueRaw(rawJSON)
-	if !ok {
-		return time.Time{}, false
-	}
-	var millis int64
 	switch {
-	case raw >= 100_000_000_000_000_000: // nanoseconds
-		millis = raw / 1_000_000
-	case raw >= 100_000_000_000_000: // microseconds
-		millis = raw / 1_000
-	case raw >= 100_000_000_000: // milliseconds
-		millis = raw
-	default: // seconds
-		millis = raw * 1_000
+	case !hasAttrs:
+	case r.shape < callSpan && x.tokens(&r, raw):
+		x.usage = append(x.usage, &r)
+	case r.is[callSpan]:
+		if r.tool = x.attr("gen_ai.tool.name"); r.tool == "" {
+			return
+		}
+		r.at = x.time()
+		start := x.line.Get("startTime") // a call is dated by its start
+		if t, ok := pair(start); ok {
+			r.at = t
+		} else if t, ok := scalar(start); ok {
+			r.at = t
+		}
+		x.tools = append(x.tools, &r)
 	}
-	return time.UnixMilli(millis).UTC(), true
 }
 
-func timestampFromUnixNanos(rawJSON json.RawMessage) (time.Time, bool) {
-	raw, ok := numberValueRaw(rawJSON)
-	if !ok || raw <= 0 {
-		return time.Time{}, false
+// tokens reads the usage of a record. ok is false if it has none.
+func (x *export) tokens(r *record, raw []byte) (ok bool) {
+	in, out := x.counter("gen_ai.usage.input_tokens"), x.counter("gen_ai.usage.output_tokens")
+	read := x.counter("gen_ai.usage.cache_read.input_tokens")
+	write := x.counter("gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation.input_tokens")
+	reasoning := x.counter("gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_tokens")
+	total := x.counter("gen_ai.usage.total_tokens", "gen_ai.usage.total.token_count")
+	// The input includes the cache. Only a total that has room for the cache writes
+	// beside the input shows an exporter that keeps them apart.
+	in = max(in-read, 0)
+	if write <= in && (total <= 0 || in+read+write+out > total) {
+		in -= write
 	}
-	return time.UnixMilli(raw / 1_000_000).UTC(), true
+	out, reasoning = tokenutil.ApplyTotalFallback(in, out, write, read, reasoning, total)
+	if total = cmp.Or(total, in+out+write+read); total == 0 { // reasoning is a part of the output
+		return false
+	}
+	r.at, r.nano = x.time(), x.counter(nanoAIUAttr)
+	if r.at.IsZero() && (r.trace == "" || r.span == "") {
+		r.stamp = contentStamp(raw)
+	}
+	if n, ok := number(x.attrs.Get("turn.index")); ok {
+		r.turn = strconv.FormatInt(n, 10)
+	} else if n, ok := number(x.attrs.Get("copilot_chat.turn.index")); ok {
+		r.turn = strconv.FormatInt(n, 10)
+	}
+	r.event = model.UsageEvent{
+		Tool: model.ToolCopilot, Provider: model.ProviderGitHub, Kind: model.KindUsage,
+		InputTokens: in, OutputTokens: out, CacheCreationTokens: write, CacheReadTokens: read,
+		ReasoningTokens: reasoning, TotalTokens: total, RequestID: x.attr("gen_ai.response.id"), Raw: x.audit(r),
+	}
+	return true
 }
 
-// rawAttrKeys is the ALLOW-LIST of OTEL attributes persisted in
-// UsageEvent.Raw: the usage counters an audit of the stored accounting needs,
-// the model/provider identity behind them, and the identifiers the dedup key
-// and session mapping are built from.
-//
-// It is an allow-list on purpose. An exporter told to capture message content
-// (OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT and the Copilot-specific
-// equivalents) writes prompt and completion text into the same attribute map,
-// under keys that vary by exporter version — so denying known-bad keys would
-// start leaking the day a new content attribute appears, while an unlisted key
-// is simply never read (issue #42, closing the gap #17 left open).
-var rawAttrKeys = []string{
-	// Usage counters, every spelling toCandidate reads.
-	"gen_ai.usage.input_tokens",
-	"gen_ai.usage.output_tokens",
-	"gen_ai.usage.cache_read.input_tokens",
-	"gen_ai.usage.cache_write.input_tokens",
-	"gen_ai.usage.cache_creation.input_tokens",
-	"gen_ai.usage.reasoning.output_tokens",
-	"gen_ai.usage.reasoning_tokens",
-	"gen_ai.usage.total_tokens",
-	"gen_ai.usage.total.token_count",
-	// The vendor's own valuation of the call, which is what the stamped cost is
-	// derived from and therefore part of auditing the stored accounting.
-	nanoAIUAttr,
-	// Model, provider and operation identity.
-	"gen_ai.request.model",
-	"gen_ai.response.model",
-	"gen_ai.system",
-	"gen_ai.provider.name",
-	"gen_ai.operation.name",
-	"event.name",
-	// Call, conversation and turn identity: the dedup-key and session inputs.
-	"gen_ai.response.id",
-	"gen_ai.conversation.id",
-	"copilot_chat.session_id",
-	"copilot_chat.chat_session_id",
-	"session.id",
-	"github.copilot.interaction_id",
-	"turn.index",
-	"copilot_chat.turn.index",
-}
-
-// auditRecord is the stored audit payload. It mirrors the OTEL record's own
-// nesting — span identity and timing at the top, the retained attributes
-// below — so an auditor can compare it against the source line field for
-// field, the same way the claudecode and gemini payloads mirror theirs.
-type auditRecord struct {
-	TraceID    string                     `json:"traceId,omitempty"`
-	SpanID     string                     `json:"spanId,omitempty"`
-	Timestamp  string                     `json:"timestamp,omitempty"`
-	Attributes map[string]json.RawMessage `json:"attributes"`
-}
-
-// rawAudit builds the audit payload for one record from rawAttrKeys.
-// Attribute values keep their original encoding (they are raw JSON) and keys
-// are sorted by json.Marshal. Timestamp is the record's own resolved time and
-// is omitted when the record carried none — the fallback there is the file
-// mtime, which is a property of the poll, not of the record. Best-effort: an
-// un-marshalable payload yields an empty raw rather than failing the parse.
-func rawAudit(rec *otelRecord, attrs map[string]json.RawMessage) string {
-	a := auditRecord{Attributes: make(map[string]json.RawMessage, len(rawAttrKeys))}
-	if v, ok := traceIDFromRecord(rec); ok {
-		a.TraceID = v
-	}
-	if v, ok := spanIDFromRecord(rec); ok {
-		a.SpanID = v
-	}
-	if rec.hasTS {
-		a.Timestamp = rec.ts.UTC().Format(time.RFC3339Nano)
-	}
-	for _, k := range rawAttrKeys {
-		if v, ok := attrs[k]; ok && len(v) > 0 {
-			a.Attributes[k] = v
+// audit keeps the listed attributes as the exporter wrote them.
+func (x *export) audit(r *record) string {
+	attrs := []byte{'{'}
+	for _, key := range rawAttrKeys {
+		if v := x.attrs.Get(key); v != nil {
+			attrs = append(append(append(append(attrs, '"'), key...), '"', ':'), v...)
+			attrs = append(attrs, ',')
 		}
 	}
-	b, err := json.Marshal(a)
-	if err != nil {
-		return ""
+	var w jscan.Writer
+	w.Str("traceId", r.trace)
+	w.Str("spanId", r.span)
+	if !r.at.IsZero() {
+		w.Str("timestamp", r.at.Format(time.RFC3339Nano))
 	}
-	return string(b)
+	w.Any("attributes", json.RawMessage(append(bytes.TrimSuffix(attrs, []byte{','}), '}')))
+	return w.String()
+}
+
+// contentStamp hashes a record that has no time, for its key. The time of the file
+// would give a new key at each append. The stored keys hash the sorted members.
+func contentStamp(raw []byte) string {
+	var v map[string]any
+	_ = json.Unmarshal(raw, &v) // the line is valid
+	b, _ := json.Marshal(v)
+	sum := sha1.Sum(b)
+	return fmt.Sprintf("c%x", sum[:8])
+}
+
+// time returns the time of the record, or the zero time. A span counts when it
+// ends.
+func (x *export) time() time.Time {
+	for _, key := range [...]string{"endTime", "startTime", "hrTime", "_hrTime", "time"} {
+		if t, ok := pair(x.line.Get(key)); ok {
+			return t
+		}
+	}
+	for _, key := range [...]string{"timestamp", "observedTimestamp"} {
+		if t, ok := scalar(x.line.Get(key)); ok {
+			return t
+		}
+	}
+	if n, _ := number(x.line.Get("timeUnixNano")); n > 0 {
+		return time.UnixMilli(n / 1e6).UTC()
+	}
+	return time.Time{}
+}
+
+// pair reads the [seconds, nanoseconds] form of a time.
+func pair(v jscan.Value) (time.Time, bool) {
+	var n [2]int64
+	i := 0
+	for item := range v.Items() {
+		if i < len(n) {
+			var ok bool
+			if n[i], ok = number(item); !ok {
+				return time.Time{}, false
+			}
+		}
+		i++
+	}
+	return time.UnixMilli(n[0]*1000 + n[1]/1e6).UTC(), i >= len(n)
+}
+
+// scalar reads a time whose unit follows from its size.
+func scalar(v jscan.Value) (time.Time, bool) {
+	n, ok := number(v)
+	switch {
+	case n >= 1e17:
+		n /= 1e6
+	case n >= 1e14:
+		n /= 1e3
+	case n < 1e11:
+		n *= 1e3
+	}
+	return time.UnixMilli(n).UTC(), ok
+}
+
+// key identifies a call. It needs the index of the record only without ids.
+func (r *record) key() string {
+	at, index := r.stamp, strconv.Itoa(r.index)
+	if !r.at.IsZero() {
+		at = strconv.FormatInt(r.at.UnixMilli(), 10)
+	}
+	kind := "span:"
+	switch {
+	case r.shape == turnLog && r.trace != "":
+		return "agent-turn:" + r.trace + ":" + cmp.Or(r.turn, "idx-"+index)
+	case r.shape == turnLog:
+		return "agent-turn:" + r.session + ":" + cmp.Or(r.turn, "idx-"+index) + ":" + index
+	case r.shape == inferenceLog && r.trace != "" && r.span != "":
+		return "log:" + r.trace + ":" + r.span
+	case r.trace != "" && r.span != "":
+		return r.trace + ":" + r.span
+	case r.shape == inferenceLog:
+		kind = "log:"
+	}
+	return kind + r.session + ":" + at + ":" + index
+}
+
+// readExport reads the usage and the tool calls of one export file.
+func readExport(ctx context.Context, src adapter.Source, f io.Reader, mtime time.Time) (obs adapter.Observation, skipped, err error) {
+	x := export{spans: map[string]*record{}, traces: map[string]*trace{}}
+	if skipped, err = eachLine(ctx, src.Path, f, x.read); err != nil {
+		return obs, nil, err
+	}
+	for _, r := range slices.Concat(x.usage, x.tools) {
+		t := x.traces[r.trace]
+		if t == nil {
+			t = &trace{}
+		}
+		r.model = cmp.Or(r.model, t.model, "unknown")
+		r.session = cmp.Or(r.session, t.session, r.trace, "unknown-session")
+	}
+	calls, err := dropArchivedRepeats(ctx, dropRepeats(x.usage, nil), src.Path)
+	if err != nil {
+		return obs, nil, fmt.Errorf("copilot: read archives of %s: %w", src.Path, err)
+	}
+	x.addSubAgentCosts(calls, costDBOf(src))
+	for _, r := range calls {
+		ev := r.event
+		ev.Model, ev.SessionID, ev.EventTime, ev.SourcePath = r.model, r.session, r.at, src.Path
+		ev.DedupKey = model.ToolCopilot + "|" + r.key()
+		if ev.EventTime.IsZero() {
+			ev.EventTime = mtime
+		}
+		// A call without a cost has no price. A zero would say that it was free.
+		if cost := microUSDFromNanoAIU(r.nano); cost > 0 {
+			ev.SetCost(cost, PriceSourceAIU)
+		}
+		obs.Events = append(obs.Events, ev)
+		// The agent of the session itself has no name.
+		if agent := x.above(r, agentSpan); agent != nil && agent.agent != "" {
+			obs.TurnContexts = append(obs.TurnContexts, model.TurnContext{
+				UsageDedupKey: ev.DedupKey, Tool: model.ToolCopilot, Dimension: model.DimensionAgent, Value: agent.agent,
+				SessionID: ev.SessionID, Model: ev.Model, EventTime: ev.EventTime, SourcePath: src.Path,
+			})
+		}
+	}
+	for _, r := range x.tools {
+		key := r.trace + ":" + r.span
+		if r.trace == "" || r.span == "" {
+			if key = "call:" + r.call; r.call == "" {
+				continue // it has no stable identity
+			}
+		}
+		if r.at.IsZero() {
+			r.at = mtime
+		}
+		obs.Activity = append(obs.Activity, model.ActivityEvent{
+			Tool: model.ToolCopilot, Kind: model.ActivityTool, Name: r.tool, SessionID: r.session, EventTime: r.at,
+			CallsInTurn: 1, SourcePath: src.Path, DedupKey: model.ToolCopilot + "|tool|" + key,
+		})
+	}
+	return obs, skipped, nil
+}
+
+// dropRepeats drops each record that a better shape of the same call makes
+// redundant. The records of earlier files take part, but are not returned.
+func dropRepeats(calls, earlier []*record) []*record {
+	best := make(map[string]int) // by trace and by response, one more than the shape
+	keys := func(r *record) [2]string { return [2]string{"t" + r.trace, "r" + r.event.RequestID} }
+	for _, r := range slices.Concat(earlier, calls) {
+		for _, key := range keys(r) {
+			if b := best[key]; len(key) > 1 && (b == 0 || r.shape < b-1) {
+				best[key] = r.shape + 1
+			}
+		}
+	}
+	return slices.DeleteFunc(calls, func(r *record) bool {
+		for _, key := range keys(r) {
+			if b := best[key]; b > 0 && b-1 < r.shape {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// dropArchivedRepeats also drops the repeats of calls in the earlier files of a
+// rolled-over export. The CLI writes a summary after its chat spans, so an earlier
+// file is read only for a summary without them.
+//
+// A rollover can also cut the spans above a sub-agent call. The call then has no
+// cost and no agent, but its tokens are correct.
+func dropArchivedRepeats(ctx context.Context, calls []*record, path string) ([]*record, error) {
+	repeat := func(r *record) bool { return r.shape != chatSpan }
+	if !slices.ContainsFunc(calls, repeat) {
+		return calls, nil
+	}
+	for _, file := range earlierFiles(path) {
+		f, err := os.Open(file) // read-only
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		x := export{spans: map[string]*record{}, traces: map[string]*trace{}}
+		_, err = eachLine(ctx, file, f, x.read)
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		if calls = dropRepeats(calls, x.usage); !slices.ContainsFunc(calls, repeat) {
+			break
+		}
+	}
+	return calls, nil
+}
+
+// maxSpanWalk ends the walk in a cyclic export. A real chain has two links.
+const maxSpanWalk = 8
+
+// above returns r, or the nearest span above it, that has the shape.
+func (x *export) above(r *record, shape int) *record {
+	for hop := 0; r != nil && hop <= maxSpanWalk; hop++ {
+		if r.is[shape] {
+			return r
+		}
+		r = x.spans[r.parent]
+	}
+	return nil
+}
+
+// addSubAgentCosts adds the cost of the session store to the calls of sub-agents.
+// The tool span above such a call has the id that the store names. When several
+// calls are below one tool span, the store does not say how to split the cost, so
+// they get none. Without a readable store the calls have no price.
+func (x *export) addSubAgentCosts(calls []*record, db string) {
+	owned := make(map[string][]*record)
+	for _, r := range calls {
+		if r.nano > 0 || r.shape != chatSpan {
+			continue
+		}
+		if agent := x.above(r, agentSpan); agent != nil && agent.agent != "" {
+			if tool := x.above(agent, callSpan); tool != nil && tool.call != "" {
+				owned[tool.call] = append(owned[tool.call], r)
+			}
+		}
+	}
+	if db == "" || len(owned) == 0 {
+		return
+	}
+	costs, err := loadSubAgentCosts(db)
+	for id, below := range owned {
+		if err == nil && len(below) == 1 {
+			below[0].nano = costs[id]
+		}
+	}
 }

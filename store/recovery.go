@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,9 +50,7 @@ type Verification struct {
 	RowCounts        map[string]int64 `json:"row_counts,omitempty"`
 }
 
-// StateError turns a completed non-ok verification into an error suitable for
-// a command exit. Newer schemas preserve ErrSchemaNewer for callers that branch
-// on it.
+// StateError returns nil for OK and wraps ErrSchemaNewer for a newer schema.
 func (v Verification) StateError() error {
 	if v.State == VerificationOK {
 		return nil
@@ -62,9 +61,7 @@ func (v Verification) StateError() error {
 	return errors.New(v.Reason)
 }
 
-// RecordedSchemaVersion reads only the version stamp from an existing
-// database. It returns 0 for an unversioned or unrecognized layout and never
-// creates or migrates the file.
+// RecordedSchemaVersion reads the version without migration and returns zero for an unknown format.
 func RecordedSchemaVersion(ctx context.Context, path string) (int, error) {
 	db, absolute, err := openRecoveryReadOnly(ctx, path)
 	if err != nil {
@@ -78,12 +75,8 @@ func RecordedSchemaVersion(ctx context.Context, path string) (int, error) {
 	return version, nil
 }
 
-// prepareMigration verifies and snapshots a recognized older database before
-// Open creates a writable SQLite connection. Its caller must already own the
-// process-level collection lock; store owns the database mechanics, while the
-// command/lifecycle layer owns cross-process collection coordination.
-func prepareMigration(ctx context.Context, path string) (string, error) {
-	info, err := os.Stat(path)
+func prepareMigration(ctx context.Context, path, abs string) (string, error) {
+	info, err := os.Stat(abs)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
@@ -93,18 +86,20 @@ func prepareMigration(ctx context.Context, path string) (string, error) {
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return "", nil
 	}
-	version, err := RecordedSchemaVersion(ctx, path)
+	version, err := RecordedSchemaVersion(ctx, abs)
 	if err != nil {
 		return "", err
 	}
 	if version > SchemaVersion {
-		return "", fmt.Errorf("%w: %s records v%d, this binary's is v%d; upgrade aiusage to open it",
-			ErrSchemaNewer, path, version, SchemaVersion)
+		return "", newerSchema(path, version)
 	}
 	if version < 1 || version == SchemaVersion {
 		return "", nil
 	}
+	return preMigrationBackup(ctx, path, version)
+}
 
+func preMigrationBackup(ctx context.Context, path string, version int) (string, error) {
 	verification, err := Verify(ctx, path)
 	if err != nil {
 		return "", fmt.Errorf("store: pre-migration verification of %s failed before any schema statement: %w", path, err)
@@ -126,32 +121,40 @@ func prepareMigration(ctx context.Context, path string) (string, error) {
 	return backup.Path, nil
 }
 
-func nextPreMigrationBackupPath(database string, from, to int, now time.Time) (string, error) {
-	absolute, err := filepath.Abs(database)
+func migrateWithBackup(ctx context.Context, db *sql.DB, path string, version int) error {
+	backup, err := preMigrationBackup(ctx, path, version)
 	if err != nil {
-		return "", fmt.Errorf("resolve database path %s: %w", database, err)
+		return err
 	}
-	directory := filepath.Join(filepath.Dir(absolute), "backups")
-	stem := fmt.Sprintf("pre-migration-v%d-to-v%d-%s", from, to, now.UTC().Format("20060102T150405Z"))
-	for sequence := 1; ; sequence++ {
-		name := stem + ".db"
-		if sequence > 1 {
-			name = fmt.Sprintf("%s-%d.db", stem, sequence)
-		}
-		candidate := filepath.Join(directory, name)
+	if err := applyMigrations(ctx, db, version, SchemaVersion, migrations); err != nil {
+		return migrationFailure(ctx, db, path, backup, err)
+	}
+	return verifyCompletedMigration(ctx, path, backup)
+}
+
+func nextPreMigrationBackupPath(database string, from, to int, now time.Time) (string, error) {
+	return uniquePath(database, "backups", fmt.Sprintf("pre-migration-v%d-to-v%d", from, to), ".db", now)
+}
+
+func uniquePath(path, subdir, label, ext string, now time.Time) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	stem := filepath.Join(filepath.Dir(abs), subdir, label+"-"+now.UTC().Format("20060102T150405Z"))
+	candidate := stem + ext
+	for n := 2; ; n++ {
 		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
 			return candidate, nil
 		} else if err != nil {
-			return "", fmt.Errorf("inspect backup path %s: %w", candidate, err)
+			return "", err
 		}
+		candidate = stem + "-" + strconv.Itoa(n) + ext
 	}
 }
 
 func migrationFailure(ctx context.Context, db *sql.DB, path, backup string, migrationErr error) error {
-	version := 0
-	if recorded, err := readSchemaVersion(ctx, db); err == nil {
-		version = recorded
-	}
+	version, _ := readSchemaVersion(ctx, db)
 	return fmt.Errorf(
 		"store: migration of %s failed; surviving schema is v%d and verified snapshot is %s; "+
 			"verify with `aiusage db verify %s`, retry with `aiusage --db %s once`, or restore with `aiusage --db %s db restore %s --replace`: %w",
@@ -183,8 +186,7 @@ type BackupResult struct {
 	Verification  Verification      `json:"verification"`
 }
 
-// BackupProgress reports coarse phases and completed Online Backup batches.
-// Callers may omit the callback when they do not need interactive progress.
+// BackupProgress gives the current phase and number of completed copy batches.
 type BackupProgress struct {
 	Phase   string `json:"phase"`
 	Batches int64  `json:"batches"`
@@ -196,150 +198,83 @@ const (
 	BackupPhasePublishing = "publishing"
 )
 
-// Verify checks an existing database without creating, migrating, repairing,
-// checkpointing, or changing permissions.
+// Verify checks integrity, foreign keys, schema and derived counts in one read snapshot.
 func Verify(ctx context.Context, path string) (Verification, error) {
-	db, absolute, err := openRecoveryReadOnly(ctx, path)
-	result := Verification{Path: absolute, RowCounts: map[string]int64{}}
-	if err != nil {
-		if isCorruptSQLiteError(err) {
-			result.State = VerificationCorrupt
-			result.Reason = "SQLite integrity check could not read the database: " + err.Error()
-			result.IntegrityErrors = []string{err.Error()}
-			return result, nil
+	db, abs, err := openRecoveryReadOnly(ctx, path)
+	v := Verification{Path: abs, RowCounts: map[string]int64{}}
+	fail := func(reason string, issues *[]string, err error) (Verification, error) {
+		if err != nil {
+			if ctx.Err() != nil {
+				return Verification{}, ctx.Err()
+			}
+			if isBusySQLiteError(err) {
+				return Verification{}, fmt.Errorf("store: verify %s: %w", abs, err)
+			}
+			*issues = append(*issues, err.Error())
 		}
+		v.State, v.Reason = VerificationCorrupt, reason+": "+strings.Join(*issues, "; ")
+		return v, nil
+	}
+	var tx *sql.Tx
+	if err == nil {
+		defer db.Close()
+		tx, err = db.BeginTx(ctx, nil)
+	}
+	if err == nil {
+		defer tx.Rollback()
+		v.IntegrityErrors, err = integrityCheck(ctx, tx)
+	}
+	if err != nil && !isCorruptSQLiteError(err) {
 		return Verification{}, err
 	}
-	defer db.Close()
-
-	integrityErrors, err := integrityCheck(ctx, db)
+	v.IntegrityOK = err == nil && len(v.IntegrityErrors) == 0
+	if !v.IntegrityOK {
+		return fail("SQLite integrity_check failed", &v.IntegrityErrors, err)
+	}
+	v.ForeignKeyErrors, err = foreignKeyCheck(ctx, tx)
+	v.ForeignKeysOK = err == nil && len(v.ForeignKeyErrors) == 0
+	if !v.ForeignKeysOK {
+		return fail("SQLite foreign_key_check failed", &v.ForeignKeyErrors, err)
+	}
+	v.SchemaVersion, v.Reason, err = recordedSchemaVersion(ctx, tx)
 	if err != nil {
-		if ctx.Err() != nil {
-			return Verification{}, ctx.Err()
-		}
-		if isCorruptSQLiteError(err) {
-			result.State = VerificationCorrupt
-			result.Reason = "SQLite integrity check could not read the database: " + err.Error()
-			result.IntegrityErrors = []string{err.Error()}
-			return result, nil
-		}
-		return Verification{}, fmt.Errorf("store: verify integrity of %s: %w", absolute, err)
+		return fail("application schema metadata is unreadable", &v.SchemaErrors, err)
 	}
-	result.IntegrityErrors = integrityErrors
-	result.IntegrityOK = len(integrityErrors) == 0
-	if !result.IntegrityOK {
-		result.State = VerificationCorrupt
-		result.Reason = "SQLite integrity_check failed: " + strings.Join(integrityErrors, "; ")
-		return result, nil
+	v.State = VerificationIncompatible
+	if v.SchemaVersion > SchemaVersion {
+		v.Reason = fmt.Sprintf("schema v%d is newer than this binary's v%d", v.SchemaVersion, SchemaVersion)
 	}
-
-	foreignKeyErrors, err := foreignKeyCheck(ctx, db)
+	if v.Reason != "" {
+		return v, nil
+	}
+	v.Compatible = v.SchemaVersion == SchemaVersion
+	tables, issues, err := inspectSchema(ctx, tx, v.SchemaVersion)
+	v.SchemaErrors = issues
+	v.ApplicationSchemaOK = err == nil && len(issues) == 0
+	if !v.ApplicationSchemaOK {
+		return fail("required application schema is damaged", &v.SchemaErrors, err)
+	}
+	stale, activity, err := v.counts(ctx, tx, tables)
 	if err != nil {
-		if ctx.Err() != nil {
-			return Verification{}, ctx.Err()
+		return fail("required application table is unreadable", &v.SchemaErrors, err)
+	}
+	if !v.Compatible {
+		v.Reason = fmt.Sprintf("schema v%d is recognized but this binary requires v%d. Migrate a staged copy.", v.SchemaVersion, SchemaVersion)
+		return v, nil
+	}
+	v.RollupChecked, v.RollupStale = true, stale || activity
+	v.State, v.Reason = VerificationOK, "database integrity, schema, append-only protections, and rollup agree"
+	if v.RollupStale {
+		what := "usage rollup"
+		if activity {
+			what = "activity usage counts"
 		}
-		if isBusySQLiteError(err) {
-			return Verification{}, fmt.Errorf("store: verify foreign keys of %s: %w", absolute, err)
+		if stale && activity {
+			what = "usage rollup and activity usage counts"
 		}
-		result.State = VerificationCorrupt
-		result.Reason = "SQLite foreign_key_check could not inspect the database: " + err.Error()
-		result.ForeignKeyErrors = []string{err.Error()}
-		return result, nil
+		v.State, v.Reason = VerificationRepairable, "derived "+what+" differ from history. Run aiusage once to rebuild them."
 	}
-	result.ForeignKeyErrors = foreignKeyErrors
-	result.ForeignKeysOK = len(foreignKeyErrors) == 0
-	if !result.ForeignKeysOK {
-		result.State = VerificationCorrupt
-		result.Reason = "SQLite foreign_key_check failed: " + strings.Join(foreignKeyErrors, "; ")
-		return result, nil
-	}
-
-	version, versionReason, err := recordedSchemaVersion(ctx, db)
-	if err != nil {
-		if ctx.Err() != nil || isBusySQLiteError(err) {
-			return Verification{}, fmt.Errorf("store: read schema version from %s: %w", absolute, err)
-		}
-		result.State = VerificationCorrupt
-		result.Reason = "application schema metadata is unreadable: " + err.Error()
-		result.SchemaErrors = []string{err.Error()}
-		return result, nil
-	}
-	result.SchemaVersion = version
-	if version < 1 || version > SchemaVersion {
-		result.State = VerificationIncompatible
-		result.Reason = versionReason
-		if result.Reason == "" {
-			result.Reason = fmt.Sprintf("schema v%d is newer than this binary's v%d", version, SchemaVersion)
-		}
-		return result, nil
-	}
-	result.Compatible = version == SchemaVersion
-
-	schemaErrors, err := verifyRecognizedSchema(ctx, db, version)
-	if err != nil {
-		if ctx.Err() != nil || isBusySQLiteError(err) {
-			return Verification{}, fmt.Errorf("store: verify schema of %s: %w", absolute, err)
-		}
-		schemaErrors = append(schemaErrors, err.Error())
-	}
-	result.SchemaErrors = schemaErrors
-	result.ApplicationSchemaOK = len(schemaErrors) == 0
-	if !result.ApplicationSchemaOK {
-		result.State = VerificationCorrupt
-		result.Reason = "required application schema is damaged: " + strings.Join(schemaErrors, "; ")
-		return result, nil
-	}
-
-	counts, err := availableRowCounts(ctx, db, version)
-	if err != nil {
-		if ctx.Err() != nil || isBusySQLiteError(err) {
-			return Verification{}, fmt.Errorf("store: count rows in %s: %w", absolute, err)
-		}
-		result.State = VerificationCorrupt
-		result.Reason = "required application table is unreadable: " + err.Error()
-		result.SchemaErrors = []string{err.Error()}
-		return result, nil
-	}
-	result.RowCounts = counts
-
-	if version != SchemaVersion {
-		result.State = VerificationIncompatible
-		result.Reason = fmt.Sprintf("schema v%d is recognized but this binary requires v%d; preserve it or migrate a staged copy", version, SchemaVersion)
-		return result, nil
-	}
-
-	reader := &Reader{db: db, path: absolute}
-	stale, err := reader.RollupStale(ctx)
-	var activityStale bool
-	if err == nil {
-		activityStale, err = reader.activityUsageCountsStale(ctx)
-	}
-	if err != nil {
-		if ctx.Err() != nil || isBusySQLiteError(err) {
-			return Verification{}, fmt.Errorf("store: verify rollup in %s: %w", absolute, err)
-		}
-		result.State = VerificationCorrupt
-		result.Reason = "derived rollup could not be checked: " + err.Error()
-		result.SchemaErrors = []string{err.Error()}
-		return result, nil
-	}
-	result.RollupChecked = true
-	result.RollupStale = stale || activityStale
-	if result.RollupStale {
-		result.State = VerificationRepairable
-		result.Reason = "derived rollup does not match the ledger; run aiusage once or let the collector rebuild it"
-		if activityStale {
-			result.Reason = "derived activity usage counts do not match the activity ledger; run aiusage once or let the collector rebuild them"
-			if stale {
-				result.Reason = "derived usage rollup and activity usage counts do not match their ledgers; run aiusage once or let the collector rebuild them"
-			}
-		}
-		return result, nil
-	}
-
-	result.State = VerificationOK
-	result.Reason = "database integrity, schema, append-only protections, and rollup agree"
-	return result, nil
+	return v, nil
 }
 
 // Backup creates a complete SQLite snapshot through the driver's Online Backup
@@ -348,9 +283,7 @@ func Backup(ctx context.Context, source, destination string) (BackupResult, erro
 	return backupWithHooks(ctx, source, destination, nil, backupHooks{})
 }
 
-// BackupWithProgress is Backup with coarse progress notifications for an
-// interactive command. The callback runs synchronously and must return
-// promptly.
+// BackupWithProgress calls report synchronously as the online backup advances.
 func BackupWithProgress(ctx context.Context, source, destination string, report func(BackupProgress)) (BackupResult, error) {
 	return backupWithHooks(ctx, source, destination, report, backupHooks{})
 }
@@ -364,7 +297,7 @@ func backupWithHooks(ctx context.Context, source, destination string, report fun
 	if err := ctx.Err(); err != nil {
 		return BackupResult{}, err
 	}
-	sourcePath, destinationPath, err := validateBackupPaths(source, destination)
+	sourcePath, destinationPath, _, err := transferPaths(source, destination, false)
 	if err != nil {
 		return BackupResult{}, err
 	}
@@ -379,17 +312,9 @@ func backupWithHooks(ctx context.Context, source, destination string, report fun
 		return BackupResult{}, fmt.Errorf("store: backup source and destination resolve to the same file: %s", sourcePath)
 	}
 
-	tmp, err := os.CreateTemp(destinationDir, "."+filepath.Base(destinationPath)+".partial-*")
+	partial, err := tempPath(destinationDir, "."+filepath.Base(destinationPath)+".partial-*")
 	if err != nil {
-		return BackupResult{}, fmt.Errorf("store: create backup partial in %s: %w", destinationDir, err)
-	}
-	partial := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		os.Remove(partial)
-		return BackupResult{}, fmt.Errorf("store: close backup partial %s: %w", partial, err)
-	}
-	if err := os.Remove(partial); err != nil {
-		return BackupResult{}, fmt.Errorf("store: prepare backup partial %s: %w", partial, err)
+		return BackupResult{}, err
 	}
 	defer removeBackupPartial(partial)
 
@@ -451,16 +376,8 @@ func backupWithHooks(ctx context.Context, source, destination string, report fun
 	}
 
 	verification.Path = destinationPath
-	return BackupResult{
-		Path:          destinationPath,
-		SizeBytes:     size,
-		SHA256:        digest,
-		SchemaVersion: verification.SchemaVersion,
-		Compatible:    verification.Compatible,
-		State:         verification.State,
-		RowCounts:     verification.RowCounts,
-		Verification:  verification,
-	}, nil
+	return BackupResult{Path: destinationPath, SizeBytes: size, SHA256: digest, SchemaVersion: verification.SchemaVersion,
+		Compatible: verification.Compatible, State: verification.State, RowCounts: verification.RowCounts, Verification: verification}, nil
 }
 
 func reportBackupProgress(report func(BackupProgress), progress BackupProgress) {
@@ -469,49 +386,69 @@ func reportBackupProgress(report func(BackupProgress), progress BackupProgress) 
 	}
 }
 
-func openRecoveryReadOnly(ctx context.Context, path string) (*sql.DB, string, error) {
+func regularFile(path string) (string, os.FileInfo, error) {
 	if path == "" {
-		return nil, "", fmt.Errorf("store: empty database path")
+		return "", nil, fmt.Errorf("store: empty database path")
 	}
-	absolute, err := filepath.Abs(path)
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, "", fmt.Errorf("store: resolve database path %s: %w", path, err)
+		return "", nil, err
 	}
-	info, err := os.Stat(absolute)
+	info, err := os.Stat(abs)
 	if err != nil {
-		return nil, absolute, fmt.Errorf("store: stat database %s: %w", absolute, err)
+		return abs, nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, absolute, fmt.Errorf("store: database path is not a regular file: %s", absolute)
+		return abs, nil, fmt.Errorf("store: database path is not a regular file: %s", abs)
 	}
+	return abs, info, nil
+}
 
-	dsn := sqliteFileURI(absolute, true)
-	db, err := sql.Open("sqlite", dsn)
+func openRecoveryReadOnly(ctx context.Context, path string) (*sql.DB, string, error) {
+	abs, _, err := regularFile(path)
 	if err != nil {
-		return nil, absolute, fmt.Errorf("store: open %s read-only: %w", absolute, err)
+		return nil, abs, err
+	}
+	db, err := openRecovery(ctx, abs, "ro")
+	return db, abs, err
+}
+
+func openRecovery(ctx context.Context, path, mode string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", databaseURI(path, mode))
+	if err != nil {
+		return nil, err
 	}
 	db.SetMaxOpenConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
-		return nil, absolute, fmt.Errorf("store: open %s read-only: %w", absolute, err)
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
-	return db, absolute, nil
+	return db, nil
 }
 
-// sqliteFileURI encodes an absolute filesystem path without treating literal
-// question marks, fragments or percent signs as URI syntax.
 func sqliteFileURI(path string, readOnly bool) string {
+	if readOnly {
+		return databaseURI(path, "ro")
+	}
+	return databaseURI(path, "")
+}
+
+func databaseURI(path, mode string) string {
 	u := sqlitePathURL(path)
 	q := u.Query()
-	if readOnly {
-		q.Set("mode", "ro")
-		q.Add("_pragma", "query_only(1)")
-	} else {
-		q.Add("_pragma", "journal_mode(WAL)")
-		q.Add("_pragma", "synchronous(FULL)")
+	if mode != "" {
+		q.Set("mode", mode)
 	}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "foreign_keys(ON)")
+	if mode == "ro" {
+		q.Add("_pragma", "query_only(1)")
+	} else {
+		if mode == "" {
+			q.Add("_pragma", "journal_mode(WAL)")
+		}
+		q.Add("_pragma", "synchronous(FULL)")
+	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -524,57 +461,37 @@ func sqlitePathURL(path string) url.URL {
 	return url.URL{Scheme: "file", Path: slashed}
 }
 
-func integrityCheck(ctx context.Context, db *sql.DB) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `PRAGMA integrity_check`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+func integrityCheck(ctx context.Context, db rowsQuerier) ([]string, error) {
 	var failures []string
-	rowCount := 0
-	for rows.Next() {
-		rowCount++
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			return nil, err
-		}
+	var line string
+	var seen bool
+	err := scanRows(ctx, db, "PRAGMA integrity_check", nil, func() {
+		seen = true
 		if line != "ok" {
 			failures = append(failures, line)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if rowCount == 0 {
+	}, &line)
+	if !seen && err == nil {
 		return []string{"integrity_check returned no result"}, nil
 	}
-	return failures, nil
+	return failures, err
 }
 
-func foreignKeyCheck(ctx context.Context, db *sql.DB) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `PRAGMA foreign_key_check`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+func foreignKeyCheck(ctx context.Context, db rowsQuerier) ([]string, error) {
 	var failures []string
-	for rows.Next() {
-		var table, parent string
-		var rowID sql.NullInt64
-		var foreignKeyID int64
-		if err := rows.Scan(&table, &rowID, &parent, &foreignKeyID); err != nil {
-			return nil, err
+	var table, parent string
+	var rowID sql.NullString
+	var id int64
+	err := scanRows(ctx, db, "PRAGMA foreign_key_check", nil, func() {
+		if !rowID.Valid {
+			rowID.String = "without-rowid"
 		}
-		row := "without-rowid"
-		if rowID.Valid {
-			row = strconv.FormatInt(rowID.Int64, 10)
-		}
-		failures = append(failures, fmt.Sprintf("table %s row %s references %s (foreign key %d)", table, row, parent, foreignKeyID))
-	}
-	return failures, rows.Err()
+		failures = append(failures, fmt.Sprintf("table %s row %s references %s (foreign key %d)", table, rowID.String, parent, id))
+	}, &table, &rowID, &parent, &id)
+	return failures, err
 }
 
-func recordedSchemaVersion(ctx context.Context, db *sql.DB) (int, string, error) {
+func recordedSchemaVersion(ctx context.Context, db rowQuerier) (int, string, error) {
 	hasMeta, err := tableExists(ctx, db, "schema_meta")
 	if err != nil {
 		return 0, "", err
@@ -597,255 +514,151 @@ func recordedSchemaVersion(ctx context.Context, db *sql.DB) (int, string, error)
 	return version, "", nil
 }
 
-type requiredTable struct {
-	name    string
-	columns []string
+// Historical migrations never required the five optional usage_events indexes.
+// Each row names its first and last version, required columns, guard and indexes.
+type schemaSpec struct {
+	first, last           int
+	table, columns, guard string
+	indexes               []string
 }
 
-type requiredIndex struct {
-	name    string
-	table   string
-	columns []string
+const tokenColumns = "input_tokens output_tokens cache_creation_tokens cache_read_tokens reasoning_tokens total_tokens"
+
+var schemaSpecs = []schemaSpec{
+	{1, 9, "schema_meta", "key value", "", nil},
+	{1, 2, "usage_events", strings.Join(eventColumns[:len(eventColumns)-4], " "), "events", nil},
+	{3, 9, "usage_events", strings.Join(eventColumns, " "), "events", nil},
+	{1, 9, "aggregate_state", "tool acc_key model session_id project observed_time_unix " + tokenColumns + " source_path raw", "", nil},
+	{2, 9, "source_checkpoints", "tool source_path size_bytes mtime_ns read_offset watermark state", "", nil},
+	{4, 7, "usage_rollup", "bucket_start_unix tool model project " + tokenColumns + " events cost_micro_usd unpriced_events", "", nil},
+	{8, 9, "usage_rollup", "bucket_start_unix tool model project session_id provider service_tier price_class " + tokenColumns + " events cost_micro_usd unpriced_events", "", nil},
+	{5, 9, "activity_events", "id dedup_key tool kind name session_id project model event_time_unix observed_time_unix usage_dedup_key message_id request_id turn_seq calls_in_turn source_path", "activity", []string{
+		"idx_activity_event_time event_time_unix", "idx_activity_tool_name tool name", "idx_activity_name_time name event_time_unix",
+		"idx_activity_kind_time kind event_time_unix", "idx_activity_session session_id", "idx_activity_usage_key usage_dedup_key"}},
+	{6, 6, "usage_skill_context", "usage_dedup_key tool skill session_id project model event_time_unix observed_time_unix source_path", "skillctx", []string{
+		"idx_skillctx_skill_time skill event_time_unix", "idx_skillctx_event_time event_time_unix", "idx_skillctx_session session_id"}},
+	{7, 9, "usage_turn_context", "usage_dedup_key dimension value tool session_id project model event_time_unix observed_time_unix source_path", "turnctx", []string{
+		"idx_turnctx_dim_value_time dimension value event_time_unix", "idx_turnctx_dim_time dimension event_time_unix", "idx_turnctx_session session_id"}},
+	{8, 9, "activity_usage_counts", "usage_dedup_key activity_count", "", nil},
+	{9, 9, "code_changes", "tool change_id session_id project known lines_added lines_removed updated_at_unix_ms observed_time_unix", "", []string{"idx_code_changes_session tool session_id project"}},
 }
 
-type requiredTrigger struct {
-	name  string
-	table string
-	event string
-}
-
-func verifyRecognizedSchema(ctx context.Context, db *sql.DB, version int) ([]string, error) {
-	tables, indexes, triggers := schemaRequirements(version)
-	var failures []string
-	for _, required := range tables {
-		exists, err := schemaObjectExists(ctx, db, "table", required.name, required.name)
-		if err != nil {
-			return failures, err
-		}
-		if !exists {
-			failures = append(failures, "missing table "+required.name)
+// NUL separates identifiers without conflating names containing spaces or commas.
+func inspectSchema(ctx context.Context, db rowsQuerier, version int) (tables, failures []string, err error) {
+	type object struct{ kind, table, name string }
+	objects := make(map[object]string, 32)
+	var k object
+	var detail sql.NullString
+	err = scanRows(ctx, db, `SELECT type,tbl_name,name,CASE type
+ WHEN 'table' THEN (SELECT group_concat(name,char(0) ORDER BY cid) FROM pragma_table_info(m.name))
+ WHEN 'index' THEN (SELECT group_concat(COALESCE(name,''),char(0) ORDER BY seqno) FROM pragma_index_info(m.name))
+ ELSE sql END FROM sqlite_master m WHERE type IN ('table','index','trigger') AND sql IS NOT NULL`, nil, func() { objects[k] = detail.String }, &k.kind, &k.table, &k.name, &detail)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, sp := range schemaSpecs {
+		if version < sp.first || version > sp.last {
 			continue
 		}
-		columns, err := columnSet(ctx, db, required.name)
-		if err != nil {
-			return failures, err
+		table := sp.table
+		tables = append(tables, table)
+		if cols, ok := objects[object{"table", table, table}]; !ok {
+			failures = append(failures, "missing table "+table)
+		} else {
+			have := strings.Split(cols, "\x00")
+			for col := range strings.FieldsSeq(sp.columns) {
+				if !slices.Contains(have, col) {
+					failures = append(failures, "table "+table+" is missing column "+col)
+				}
+			}
 		}
-		for _, column := range required.columns {
-			if !columns[column] {
-				failures = append(failures, fmt.Sprintf("table %s is missing column %s", required.name, column))
+		for _, index := range sp.indexes {
+			name, want, _ := strings.Cut(index, " ")
+			cols, ok := objects[object{"index", table, name}]
+			if !ok {
+				failures = append(failures, "missing index "+name)
+			} else if cols != strings.ReplaceAll(want, " ", "\x00") {
+				failures = append(failures, fmt.Sprintf("index %s has columns (%s), want (%s)", name, strings.ReplaceAll(cols, "\x00", ", "), strings.ReplaceAll(want, " ", ", ")))
+			}
+		}
+		if sp.guard == "" {
+			continue
+		}
+		for _, event := range []string{"UPDATE", "DELETE"} {
+			name := "trg_" + sp.guard + "_no_" + strings.ToLower(event)
+			ddl, ok := objects[object{"trigger", table, name}]
+			normalized := strings.ToUpper(strings.Join(strings.Fields(ddl), " "))
+			if !ok {
+				failures = append(failures, "missing append-only trigger "+name)
+			} else if !strings.Contains(normalized, "BEFORE "+event+" ON "+strings.ToUpper(table)) || !strings.Contains(normalized, "RAISE(ABORT") || strings.Contains(normalized, " WHEN ") {
+				failures = append(failures, "append-only trigger "+name+" does not enforce "+event)
 			}
 		}
 	}
-	for _, required := range indexes {
-		exists, err := schemaObjectExists(ctx, db, "index", required.name, required.table)
-		if err != nil {
-			return failures, err
-		}
-		if !exists {
-			failures = append(failures, "missing index "+required.name)
-			continue
-		}
-		columns, err := indexColumns(ctx, db, required.name)
-		if err != nil {
-			return failures, err
-		}
-		if strings.Join(columns, ",") != strings.Join(required.columns, ",") {
-			failures = append(failures, fmt.Sprintf("index %s has columns (%s), want (%s)", required.name, strings.Join(columns, ", "), strings.Join(required.columns, ", ")))
-		}
-	}
-	for _, required := range triggers {
-		var ddl string
-		err := db.QueryRowContext(ctx,
-			`SELECT sql FROM sqlite_master WHERE type='trigger' AND name=? AND tbl_name=?`,
-			required.name, required.table).Scan(&ddl)
-		if err == sql.ErrNoRows {
-			failures = append(failures, "missing append-only trigger "+required.name)
-			continue
-		}
-		if err != nil {
-			return failures, err
-		}
-		normalized := strings.ToUpper(strings.Join(strings.Fields(ddl), " "))
-		guard := "BEFORE " + required.event + " ON " + strings.ToUpper(required.table)
-		if !strings.Contains(normalized, guard) || !strings.Contains(normalized, "RAISE(ABORT") || strings.Contains(normalized, " WHEN ") {
-			failures = append(failures, "append-only trigger "+required.name+" does not enforce "+required.event)
-		}
-	}
-	return failures, nil
+	return tables, failures, nil
 }
 
-func schemaRequirements(version int) ([]requiredTable, []requiredIndex, []requiredTrigger) {
-	usageColumns := eventColumns[:len(eventColumns)-4]
-	if version >= 3 {
-		usageColumns = eventColumns
+// Table names come from schemaSpecs. Count and validate derived data together.
+func (v *Verification) counts(ctx context.Context, db rowQuerier, tables []string) (bool, bool, error) {
+	queries := make([]string, 0, len(tables)+2)
+	counts := make([]int64, len(tables))
+	dest := make([]any, 0, len(tables)+4)
+	for i, table := range tables {
+		queries = append(queries, "(SELECT COUNT(*) FROM "+table+")")
+		dest = append(dest, &counts[i])
 	}
-	tables := []requiredTable{
-		{"schema_meta", []string{"key", "value"}},
-		{"usage_events", usageColumns},
-		{"aggregate_state", []string{"tool", "acc_key", "model", "session_id", "project", "observed_time_unix", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens", "reasoning_tokens", "total_tokens", "source_path", "raw"}},
+	var mark, last, events int64
+	var activity bool
+	if v.Compatible {
+		queries = append(queries, rollupStatusSQL, "("+activityStaleSQL+")")
+		dest = append(dest, &mark, &last, &events, &activity)
 	}
-	// The five usage_events indexes in today's fresh schema were never part of
-	// the historical migration chain. A database legitimately upgraded from v1
-	// can therefore lack them at every later version. They are performance aids,
-	// not authoritative objects, and rejecting their absence would mislabel a
-	// valid database as corrupt.
-	var indexes []requiredIndex
-	triggers := []requiredTrigger{
-		{"trg_events_no_update", "usage_events", "UPDATE"},
-		{"trg_events_no_delete", "usage_events", "DELETE"},
+	if err := db.QueryRowContext(ctx, "SELECT "+strings.Join(queries, ",")).Scan(dest...); err != nil {
+		return false, false, err
 	}
-	if version >= 2 {
-		tables = append(tables, requiredTable{"source_checkpoints", []string{"tool", "source_path", "size_bytes", "mtime_ns", "read_offset", "watermark", "state"}})
+	for i, table := range tables {
+		v.RowCounts[table] = counts[i]
 	}
-	if version >= 4 {
-		rollupColumns := []string{"bucket_start_unix", "tool", "model", "project", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens", "reasoning_tokens", "total_tokens", "events", "cost_micro_usd", "unpriced_events"}
-		if version >= 8 {
-			rollupColumns = []string{"bucket_start_unix", "tool", "model", "project", "session_id", "provider", "service_tier", "price_class", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens", "reasoning_tokens", "total_tokens", "events", "cost_micro_usd", "unpriced_events"}
-		}
-		tables = append(tables, requiredTable{"usage_rollup", rollupColumns})
-	}
-	if version >= 5 {
-		tables = append(tables, requiredTable{"activity_events", []string{"id", "dedup_key", "tool", "kind", "name", "session_id", "project", "model", "event_time_unix", "observed_time_unix", "usage_dedup_key", "message_id", "request_id", "turn_seq", "calls_in_turn", "source_path"}})
-		indexes = append(indexes,
-			requiredIndex{"idx_activity_event_time", "activity_events", []string{"event_time_unix"}},
-			requiredIndex{"idx_activity_tool_name", "activity_events", []string{"tool", "name"}},
-			requiredIndex{"idx_activity_name_time", "activity_events", []string{"name", "event_time_unix"}},
-			requiredIndex{"idx_activity_kind_time", "activity_events", []string{"kind", "event_time_unix"}},
-			requiredIndex{"idx_activity_session", "activity_events", []string{"session_id"}},
-			requiredIndex{"idx_activity_usage_key", "activity_events", []string{"usage_dedup_key"}},
-		)
-		triggers = append(triggers,
-			requiredTrigger{"trg_activity_no_update", "activity_events", "UPDATE"},
-			requiredTrigger{"trg_activity_no_delete", "activity_events", "DELETE"},
-		)
-	}
-	if version == 6 {
-		tables = append(tables, requiredTable{"usage_skill_context", []string{"usage_dedup_key", "tool", "skill", "session_id", "project", "model", "event_time_unix", "observed_time_unix", "source_path"}})
-		indexes = append(indexes,
-			requiredIndex{"idx_skillctx_skill_time", "usage_skill_context", []string{"skill", "event_time_unix"}},
-			requiredIndex{"idx_skillctx_event_time", "usage_skill_context", []string{"event_time_unix"}},
-			requiredIndex{"idx_skillctx_session", "usage_skill_context", []string{"session_id"}},
-		)
-		triggers = append(triggers,
-			requiredTrigger{"trg_skillctx_no_update", "usage_skill_context", "UPDATE"},
-			requiredTrigger{"trg_skillctx_no_delete", "usage_skill_context", "DELETE"},
-		)
-	}
-	if version >= 7 {
-		tables = append(tables, requiredTable{"usage_turn_context", []string{"usage_dedup_key", "dimension", "value", "tool", "session_id", "project", "model", "event_time_unix", "observed_time_unix", "source_path"}})
-		indexes = append(indexes,
-			requiredIndex{"idx_turnctx_dim_value_time", "usage_turn_context", []string{"dimension", "value", "event_time_unix"}},
-			requiredIndex{"idx_turnctx_dim_time", "usage_turn_context", []string{"dimension", "event_time_unix"}},
-			requiredIndex{"idx_turnctx_session", "usage_turn_context", []string{"session_id"}},
-		)
-		triggers = append(triggers,
-			requiredTrigger{"trg_turnctx_no_update", "usage_turn_context", "UPDATE"},
-			requiredTrigger{"trg_turnctx_no_delete", "usage_turn_context", "DELETE"},
-		)
-	}
-	if version >= 8 {
-		tables = append(tables, requiredTable{"activity_usage_counts", []string{"usage_dedup_key", "activity_count"}})
-	}
-	if version >= 9 {
-		tables = append(tables, requiredTable{"code_changes", []string{"tool", "change_id", "session_id", "project", "known", "lines_added", "lines_removed", "updated_at_unix_ms", "observed_time_unix"}})
-		indexes = append(indexes, requiredIndex{"idx_code_changes_session", "code_changes", []string{"tool", "session_id", "project"}})
-	}
-	return tables, indexes, triggers
+	return max(0, mark) != last || events != v.RowCounts["usage_events"], activity, nil
 }
 
-func schemaObjectExists(ctx context.Context, db *sql.DB, kind, name, table string) (bool, error) {
-	var count int
-	err := db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM sqlite_master WHERE type=? AND name=? AND tbl_name=?`,
-		kind, name, table).Scan(&count)
-	return count == 1, err
-}
-
-func indexColumns(ctx context.Context, db *sql.DB, index string) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_index_info(?) ORDER BY seqno`, index)
+func transferPaths(source, target string, restore bool) (string, string, os.FileInfo, error) {
+	if source == "" || target == "" {
+		return "", "", nil, fmt.Errorf("store: source and target paths are required")
+	}
+	src, info, err := regularFile(source)
 	if err != nil {
-		return nil, err
+		return "", "", nil, err
 	}
-	defer rows.Close()
-	var columns []string
-	for rows.Next() {
-		var column string
-		if err := rows.Scan(&column); err != nil {
-			return nil, err
+	dst, err := filepath.Abs(target)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if src == dst {
+		return "", "", nil, fmt.Errorf("store: source and target are the same path: %s", src)
+	}
+	if existing, err := os.Stat(dst); err == nil && os.SameFile(info, existing) {
+		return "", "", nil, fmt.Errorf("store: source and target resolve to the same file: %s", src)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", "", nil, err
+	}
+	if !restore {
+		if _, err := os.Lstat(dst); err == nil {
+			return "", "", nil, fmt.Errorf("store: backup destination already exists: %s", dst)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", "", nil, err
 		}
-		columns = append(columns, column)
 	}
-	return columns, rows.Err()
+	return src, dst, info, nil
 }
 
-func availableRowCounts(ctx context.Context, db *sql.DB, version int) (map[string]int64, error) {
-	tables := []string{"schema_meta", "usage_events", "aggregate_state"}
-	if version >= 2 {
-		tables = append(tables, "source_checkpoints")
-	}
-	if version >= 4 {
-		tables = append(tables, "usage_rollup")
-	}
-	if version >= 5 {
-		tables = append(tables, "activity_events")
-	}
-	if version == 6 {
-		tables = append(tables, "usage_skill_context")
-	}
-	if version >= 7 {
-		tables = append(tables, "usage_turn_context")
-	}
-	if version >= 8 {
-		tables = append(tables, "activity_usage_counts")
-	}
-	if version >= 9 {
-		tables = append(tables, "code_changes")
-	}
-	counts := make(map[string]int64, len(tables))
-	for _, table := range tables {
-		var count int64
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM "`+table+`"`).Scan(&count); err != nil {
-			return nil, fmt.Errorf("count %s: %w", table, err)
-		}
-		counts[table] = count
-	}
-	return counts, nil
-}
-
-func validateBackupPaths(source, destination string) (string, string, error) {
-	if source == "" {
-		return "", "", fmt.Errorf("store: empty backup source path")
-	}
-	if destination == "" {
-		return "", "", fmt.Errorf("store: empty backup destination path")
-	}
-	sourcePath, err := filepath.Abs(source)
+func tempPath(dir, pattern string) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		return "", "", fmt.Errorf("store: resolve backup source %s: %w", source, err)
+		return "", err
 	}
-	info, err := os.Stat(sourcePath)
-	if err != nil {
-		return "", "", fmt.Errorf("store: stat backup source %s: %w", sourcePath, err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", "", fmt.Errorf("store: backup source is not a regular file: %s", sourcePath)
-	}
-	destinationPath, err := filepath.Abs(destination)
-	if err != nil {
-		return "", "", fmt.Errorf("store: resolve backup destination %s: %w", destination, err)
-	}
-	if filepath.Clean(sourcePath) == filepath.Clean(destinationPath) {
-		return "", "", fmt.Errorf("store: backup source and destination are the same path: %s", sourcePath)
-	}
-	if _, err := os.Lstat(destinationPath); err == nil {
-		if destinationInfo, statErr := os.Stat(destinationPath); statErr == nil && os.SameFile(info, destinationInfo) {
-			return "", "", fmt.Errorf("store: backup source and destination resolve to the same file: %s", sourcePath)
-		}
-		return "", "", fmt.Errorf("store: backup destination already exists: %s", destinationPath)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", "", fmt.Errorf("store: inspect backup destination %s: %w", destinationPath, err)
-	}
-	return sourcePath, destinationPath, nil
+	path := f.Name()
+	return path, errors.Join(f.Close(), os.Remove(path))
 }
 
 func resolvedPathsEqual(source, destination string) (bool, error) {
@@ -861,8 +674,9 @@ func resolvedPathsEqual(source, destination string) (bool, error) {
 	return filepath.Clean(resolvedSource) == filepath.Clean(resolvedDestination), nil
 }
 
-type onlineBackupConn interface {
+type onlineConn interface {
 	NewBackup(string) (*sqlite.Backup, error)
+	NewRestore(string) (*sqlite.Backup, error)
 }
 
 func copyOnline(ctx context.Context, source, destination string, onBatch func(int64)) error {
@@ -870,42 +684,46 @@ func copyOnline(ctx context.Context, source, destination string, onBatch func(in
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	u := sqlitePathURL(destination)
+	return transferOnline(ctx, db, u.String(), false, onBatch)
+}
 
+func restoreOnline(ctx context.Context, source, target string) error {
+	db, err := openRecovery(ctx, target, "rwc")
+	if err != nil {
+		return err
+	}
+	return transferOnline(ctx, db, sqliteFileURI(source, true), true, nil)
+}
+
+func transferOnline(ctx context.Context, db *sql.DB, remote string, restore bool, onBatch func(int64)) error {
+	defer db.Close()
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	return conn.Raw(func(driverConn any) error {
-		backupConn, ok := driverConn.(onlineBackupConn)
+	return conn.Raw(func(driver any) error {
+		c, ok := driver.(onlineConn)
 		if !ok {
-			return fmt.Errorf("SQLite driver does not expose the Online Backup API")
+			return fmt.Errorf("store: SQLite online backup unavailable")
 		}
-		u := sqlitePathURL(destination)
-		backup, err := backupConn.NewBackup(u.String())
+		start := c.NewBackup
+		if restore {
+			start = c.NewRestore
+		}
+		job, err := start(remote)
 		if err != nil {
 			return err
 		}
-		return stepOnlineBackup(ctx, backup, onBatch)
+		var batches int64
+		return stepOnlineTransferWithPolicy(ctx, job, job.Finish, func() {
+			batches++
+			if onBatch != nil {
+				onBatch(batches)
+			}
+		}, defaultOnlineTransferPolicy)
 	})
-}
-
-func stepOnlineBackup(ctx context.Context, backup *sqlite.Backup, onBatch func(int64)) (err error) {
-	var batches int64
-	return stepOnlineTransfer(ctx, backup, backup.Finish, func() {
-		batches++
-		if onBatch != nil {
-			onBatch(batches)
-		}
-	})
-}
-
-func stepOnlineRestore(ctx context.Context, backup *sqlite.Backup) error {
-	// NewRestore keeps the target on the caller-owned connection and opens the
-	// source as Backup's remote connection. Finish closes that source and leaves
-	// the target connection alive for database/sql to close normally.
-	return stepOnlineTransfer(ctx, backup, backup.Finish, nil)
 }
 
 type onlineStepper interface {
@@ -922,10 +740,6 @@ var defaultOnlineTransferPolicy = onlineTransferPolicy{
 	pagesPerStep:   256,
 	maxBusyRetries: 200,
 	retryDelay:     25 * time.Millisecond,
-}
-
-func stepOnlineTransfer(ctx context.Context, backup onlineStepper, finish func() error, onBatch func()) error {
-	return stepOnlineTransferWithPolicy(ctx, backup, finish, onBatch, defaultOnlineTransferPolicy)
 }
 
 func stepOnlineTransferWithPolicy(ctx context.Context, backup onlineStepper, finish func() error, onBatch func(), policy onlineTransferPolicy) (err error) {
@@ -965,26 +779,12 @@ func stepOnlineTransferWithPolicy(ctx context.Context, backup onlineStepper, fin
 	}
 }
 
-// makeBackupStandalone changes journal mode only on the unpublished snapshot.
-// Online Backup copies a WAL source's persistent journal mode into the main
-// file; switching the closed snapshot to DELETE makes the final file usable
-// without a WAL/SHM pair. No application row or source file is changed.
+// A standalone snapshot must reopen without WAL sidecars.
 func makeBackupStandalone(ctx context.Context, path string) error {
-	u, err := url.Parse(sqliteFileURI(path, true))
+	db, err := openRecovery(ctx, path, "rw")
 	if err != nil {
-		return fmt.Errorf("store: build backup URI for %s: %w", path, err)
+		return err
 	}
-	query := u.Query()
-	query.Set("mode", "rw")
-	query.Del("_pragma")
-	query.Add("_pragma", "busy_timeout(5000)")
-	u.RawQuery = query.Encode()
-
-	db, err := sql.Open("sqlite", u.String())
-	if err != nil {
-		return fmt.Errorf("store: open backup partial %s: %w", path, err)
-	}
-	db.SetMaxOpenConns(1)
 	var mode string
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil {
 		db.Close()
@@ -1021,66 +821,40 @@ func removeBackupPartial(path string) {
 	}
 }
 
-func syncFile(path string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+func syncFile(path string) error      { return syncPath(path, os.O_RDWR) }
+func syncDirectory(path string) error { return syncPath(path, os.O_RDONLY) }
+
+func syncPath(path string, flags int) error {
+	f, err := os.OpenFile(path, flags, 0)
 	if err != nil {
 		return err
 	}
-	err = f.Sync()
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return errors.Join(f.Sync(), f.Close())
 }
 
-func syncDirectory(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
 	}
-	err = f.Sync()
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	return closeErr
+	return r.reader.Read(b)
 }
 
 func fileIdentity(ctx context.Context, path string) (int64, string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, "", fmt.Errorf("store: open backup for digest %s: %w", path, err)
+		return 0, "", err
 	}
 	hash := sha256.New()
-	buffer := make([]byte, 1<<20)
-	var written int64
-	var copyErr error
-	for {
-		if err := ctx.Err(); err != nil {
-			copyErr = err
-			break
-		}
-		n, readErr := f.Read(buffer)
-		if n > 0 {
-			_, _ = hash.Write(buffer[:n])
-			written += int64(n)
-		}
-		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) {
-				copyErr = readErr
-			}
-			break
-		}
+	n, err := io.CopyBuffer(hash, contextReader{ctx, f}, make([]byte, 32<<10))
+	if err = errors.Join(err, f.Close()); err != nil {
+		return 0, "", fmt.Errorf("store: hash backup %s: %w", path, err)
 	}
-	closeErr := f.Close()
-	if copyErr != nil {
-		return 0, "", fmt.Errorf("store: hash backup %s: %w", path, copyErr)
-	}
-	if closeErr != nil {
-		return 0, "", fmt.Errorf("store: close backup after digest %s: %w", path, closeErr)
-	}
-	return written, hex.EncodeToString(hash.Sum(nil)), nil
+	return n, hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func sqlitePrimaryErrorCode(err error) (int, bool) {

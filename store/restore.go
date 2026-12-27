@@ -2,20 +2,15 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-
-	sqlite "modernc.org/sqlite"
 )
 
-// PreparedRestore is a verified current-schema staging database. The input
-// backup remains untouched; Cleanup removes only the staging file.
+// PreparedRestore holds a verified staging copy. Cleanup removes only that copy.
 type PreparedRestore struct {
 	SourcePath   string       `json:"source_path"`
 	StagePath    string       `json:"stage_path"`
@@ -43,11 +38,9 @@ type RestoreResult struct {
 	EventsMayBeAbsent     bool         `json:"events_may_be_absent"`
 }
 
-// PrepareRestore copies the input into a staging database beside the target,
-// verifies it, migrates only the staging copy when needed, and repairs only its
-// derived rollup. It does not touch the live target.
+// PrepareRestore migrates and repairs a staging copy without changing the backup or target.
 func PrepareRestore(ctx context.Context, backupPath, targetPath string) (*PreparedRestore, error) {
-	backupAbsolute, targetAbsolute, info, err := validateRestorePaths(backupPath, targetPath)
+	backupAbsolute, targetAbsolute, info, err := transferPaths(backupPath, targetPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -55,17 +48,9 @@ func PrepareRestore(ctx context.Context, backupPath, targetPath string) (*Prepar
 		return nil, fmt.Errorf("store: create restore target directory %s: %w", filepath.Dir(targetAbsolute), err)
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(targetAbsolute), ".restore-stage-*.db")
+	stage, err := tempPath(filepath.Dir(targetAbsolute), ".restore-stage-*.db")
 	if err != nil {
-		return nil, fmt.Errorf("store: create restore staging path: %w", err)
-	}
-	stage := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		os.Remove(stage)
-		return nil, fmt.Errorf("store: close restore staging path %s: %w", stage, err)
-	}
-	if err := os.Remove(stage); err != nil {
-		return nil, fmt.Errorf("store: prepare restore staging path %s: %w", stage, err)
+		return nil, err
 	}
 	plan := &PreparedRestore{
 		SourcePath:   backupAbsolute,
@@ -90,6 +75,12 @@ func PrepareRestore(ctx context.Context, backupPath, targetPath string) (*Prepar
 	if copied.SchemaVersion < 1 {
 		return nil, fmt.Errorf("store: restore input %s has no recognized aiusage schema", backupAbsolute)
 	}
+	// Backup has already verified the staged file. Recheck it after any repair.
+	if copied.State == VerificationOK {
+		plan.Verification = copied.Verification
+		failed = false
+		return plan, nil
+	}
 	if err := makePreparedStageCurrent(ctx, plan, copied.SchemaVersion); err != nil {
 		return nil, err
 	}
@@ -105,38 +96,8 @@ func PrepareRestore(ctx context.Context, backupPath, targetPath string) (*Prepar
 	return plan, nil
 }
 
-func validateRestorePaths(backupPath, targetPath string) (string, string, os.FileInfo, error) {
-	if backupPath == "" || targetPath == "" {
-		return "", "", nil, fmt.Errorf("store: restore input and target paths are required")
-	}
-	backupAbsolute, err := filepath.Abs(backupPath)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("store: resolve restore input %s: %w", backupPath, err)
-	}
-	info, err := os.Stat(backupAbsolute)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("store: stat restore input %s: %w", backupAbsolute, err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", "", nil, fmt.Errorf("store: restore input is not a regular file: %s", backupAbsolute)
-	}
-	targetAbsolute, err := filepath.Abs(targetPath)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("store: resolve restore target %s: %w", targetPath, err)
-	}
-	if filepath.Clean(backupAbsolute) == filepath.Clean(targetAbsolute) {
-		return "", "", nil, fmt.Errorf("store: restore input and target are the same path: %s", targetAbsolute)
-	}
-	if targetInfo, err := os.Stat(targetAbsolute); err == nil && os.SameFile(info, targetInfo) {
-		return "", "", nil, fmt.Errorf("store: restore input and target resolve to the same file: %s", targetAbsolute)
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", "", nil, fmt.Errorf("store: inspect restore target %s: %w", targetAbsolute, err)
-	}
-	return backupAbsolute, targetAbsolute, info, nil
-}
-
 func makePreparedStageCurrent(ctx context.Context, plan *PreparedRestore, version int) error {
-	db, err := openRestoreWritable(ctx, plan.StagePath, "rw")
+	db, err := openRecovery(ctx, plan.StagePath, "rw")
 	if err != nil {
 		return err
 	}
@@ -149,10 +110,10 @@ func makePreparedStageCurrent(ctx context.Context, plan *PreparedRestore, versio
 	}
 	ledger := &Ledger{Reader: &Reader{db: db, path: plan.StagePath}}
 	if _, err := ledger.EnsureRollup(ctx); err != nil {
-		db.Close()
+		ledger.Close()
 		return fmt.Errorf("store: repair staged restore rollup: %w", err)
 	}
-	if err := db.Close(); err != nil {
+	if err := ledger.Close(); err != nil {
 		return fmt.Errorf("store: close prepared restore %s: %w", plan.StagePath, err)
 	}
 	return nil
@@ -161,10 +122,7 @@ func makePreparedStageCurrent(ctx context.Context, plan *PreparedRestore, versio
 // ApplyRestore replaces the target through SQLite's Online Backup API. The
 // caller must stop collection and hold the collection lock for the whole call.
 func ApplyRestore(ctx context.Context, plan *PreparedRestore, targetPath string, replace bool) (RestoreResult, error) {
-	return applyRestore(ctx, plan, targetPath, replace, restoreHooks{
-		transfer:   restoreOnline,
-		postVerify: Verify,
-	})
+	return applyRestore(ctx, plan, targetPath, replace, restoreHooks{})
 }
 
 type restoreHooks struct {
@@ -205,7 +163,6 @@ func applyRestore(ctx context.Context, plan *PreparedRestore, targetPath string,
 		return result, fmt.Errorf("store: restore target exists; pass --replace to replace %s", targetAbsolute)
 	}
 
-	corruptQuarantine := ""
 	if targetExists {
 		liveVerification, verifyErr := Verify(ctx, targetAbsolute)
 		if verifyErr != nil {
@@ -216,13 +173,12 @@ func applyRestore(ctx context.Context, plan *PreparedRestore, targetPath string,
 			if quarantineErr != nil {
 				return result, fmt.Errorf("store: quarantine corrupt target before restore: %w", quarantineErr)
 			}
-			corruptQuarantine = quarantined.QuarantinePath
-			result.CorruptQuarantinePath = corruptQuarantine
+			result.CorruptQuarantinePath = quarantined.QuarantinePath
 		} else {
 			safetyPath, pathErr := nextSafetyBackupPath(targetAbsolute, liveVerification.SchemaVersion, time.Now().UTC())
 			if pathErr != nil {
 				result.TargetUsable = liveVerification.Compatible
-				return result, pathErr
+				return result, fmt.Errorf("store: inspect safety backup path: %w", pathErr)
 			}
 			safety, backupErr := Backup(ctx, targetAbsolute, safetyPath)
 			if backupErr != nil {
@@ -236,107 +192,35 @@ func applyRestore(ctx context.Context, plan *PreparedRestore, targetPath string,
 	if hooks.transfer == nil {
 		hooks.transfer = restoreOnline
 	}
-	if err := hooks.transfer(ctx, plan.StagePath, targetAbsolute); err != nil {
-		return failAppliedRestore(ctx, result, targetAbsolute, targetExists, corruptQuarantine,
-			fmt.Errorf("store: copy prepared restore into target: %w", err))
-	}
-	if err := makeBackupStandalone(ctx, targetAbsolute); err != nil {
-		return failAppliedRestore(ctx, result, targetAbsolute, targetExists, corruptQuarantine, err)
-	}
 	if hooks.postVerify == nil {
 		hooks.postVerify = Verify
 	}
-	verification, err := hooks.postVerify(ctx, targetAbsolute)
+	var v Verification
+	if err = hooks.transfer(ctx, plan.StagePath, targetAbsolute); err != nil {
+		err = fmt.Errorf("store: copy prepared restore into target: %w", err)
+	} else if err = makeBackupStandalone(ctx, targetAbsolute); err == nil {
+		if v, err = hooks.postVerify(ctx, targetAbsolute); err != nil {
+			err = fmt.Errorf("store: post-restore verification failed: %w", err)
+		} else if v.State != VerificationOK {
+			err = fmt.Errorf("store: post-restore verification is %s: %s", v.State, v.Reason)
+		} else {
+			err = representativeRestoreReads(ctx, targetAbsolute)
+		}
+	}
 	if err != nil {
-		return failAppliedRestore(ctx, result, targetAbsolute, targetExists, corruptQuarantine,
-			fmt.Errorf("store: post-restore verification failed: %w", err))
+		return failAppliedRestore(ctx, result, targetAbsolute, targetExists, result.CorruptQuarantinePath, err)
 	}
-	if verification.State != VerificationOK {
-		return failAppliedRestore(ctx, result, targetAbsolute, targetExists, corruptQuarantine,
-			fmt.Errorf("store: post-restore verification is %s: %s", verification.State, verification.Reason))
-	}
-	if err := representativeRestoreReads(ctx, targetAbsolute); err != nil {
-		return failAppliedRestore(ctx, result, targetAbsolute, targetExists, corruptQuarantine, err)
-	}
-	result.Verification = verification
-	result.TargetUsable = true
+	result.Verification, result.TargetUsable = v, true
 	return result, nil
 }
 
 func nextSafetyBackupPath(target string, version int, now time.Time) (string, error) {
-	directory := filepath.Join(filepath.Dir(target), "backups")
-	versionLabel := "unknown"
+
+	label := "unknown"
 	if version > 0 {
-		versionLabel = fmt.Sprintf("%d", version)
+		label = fmt.Sprint(version)
 	}
-	stem := fmt.Sprintf("pre-restore-v%s-%s", versionLabel, now.UTC().Format("20060102T150405Z"))
-	for sequence := 1; ; sequence++ {
-		name := stem + ".db"
-		if sequence > 1 {
-			name = fmt.Sprintf("%s-%d.db", stem, sequence)
-		}
-		candidate := filepath.Join(directory, name)
-		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
-			return candidate, nil
-		} else if err != nil {
-			return "", fmt.Errorf("store: inspect safety backup path %s: %w", candidate, err)
-		}
-	}
-}
-
-type onlineRestoreConn interface {
-	NewRestore(string) (*sqlite.Backup, error)
-}
-
-func restoreOnline(ctx context.Context, source, target string) error {
-	db, err := openRestoreWritable(ctx, target, "rwc")
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	return conn.Raw(func(driverConn any) error {
-		restoreConn, ok := driverConn.(onlineRestoreConn)
-		if !ok {
-			return fmt.Errorf("SQLite driver does not expose the Online Restore API")
-		}
-		restore, err := restoreConn.NewRestore(sqliteFileURI(source, true))
-		if err != nil {
-			return err
-		}
-		return stepOnlineRestore(ctx, restore)
-	})
-}
-
-func openRestoreWritable(ctx context.Context, path, mode string) (*sql.DB, error) {
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		return nil, fmt.Errorf("store: resolve writable database %s: %w", path, err)
-	}
-	slashed := filepath.ToSlash(absolute)
-	if !strings.HasPrefix(slashed, "/") {
-		slashed = "/" + slashed
-	}
-	u := url.URL{Scheme: "file", Path: slashed}
-	query := u.Query()
-	query.Set("mode", mode)
-	query.Add("_pragma", "busy_timeout(5000)")
-	query.Add("_pragma", "foreign_keys(ON)")
-	u.RawQuery = query.Encode()
-	db, err := sql.Open("sqlite", u.String())
-	if err != nil {
-		return nil, fmt.Errorf("store: open writable database %s: %w", absolute, err)
-	}
-	db.SetMaxOpenConns(1)
-	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("store: open writable database %s: %w", absolute, err)
-	}
-	return db, nil
+	return uniquePath(target, "backups", "pre-restore-v"+label, ".db", now)
 }
 
 func representativeRestoreReads(ctx context.Context, path string) error {
@@ -379,14 +263,9 @@ func failAppliedRestore(ctx context.Context, result RestoreResult, target string
 }
 
 func restoreQuarantinedBundle(target, quarantinePath string) error {
-	var originals []string
-	for _, original := range []string{target, target + "-wal", target + "-shm"} {
-		moved := filepath.Join(quarantinePath, filepath.Base(original))
-		if _, err := os.Lstat(moved); err == nil {
-			originals = append(originals, original)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect quarantined bundle member %s: %w", moved, err)
-		}
+	originals, err := bundlePaths(target, quarantinePath)
+	if err != nil {
+		return err
 	}
 	if len(originals) == 0 {
 		return fmt.Errorf("quarantine %s contains no SQLite bundle", quarantinePath)
@@ -421,8 +300,7 @@ func rollbackFailedRestore(ctx context.Context, result RestoreResult, target str
 	return result, fmt.Errorf("%v; restored the verified safety backup %s", cause, result.SafetyBackupPath)
 }
 
-// QuarantineResult describes an explicit reset that preserved the old SQLite
-// bundle before creating a fresh verified database.
+// QuarantineResult identifies the preserved bundle and its verified replacement.
 type QuarantineResult struct {
 	TargetPath                    string       `json:"target_path"`
 	QuarantinePath                string       `json:"quarantine_path"`
@@ -435,7 +313,7 @@ type QuarantineResult struct {
 // creates a fresh current database. The caller must stop collection and hold
 // the collection lock.
 func Quarantine(ctx context.Context, targetPath string) (QuarantineResult, error) {
-	return quarantine(ctx, targetPath, quarantineHooks{rename: os.Rename})
+	return quarantine(ctx, targetPath, quarantineHooks{})
 }
 
 type quarantineHooks struct {
@@ -444,17 +322,11 @@ type quarantineHooks struct {
 
 func quarantine(ctx context.Context, targetPath string, hooks quarantineHooks) (QuarantineResult, error) {
 	result := QuarantineResult{HistoricalCompletenessUnknown: true}
-	target, err := filepath.Abs(targetPath)
-	if err != nil {
-		return result, fmt.Errorf("store: resolve quarantine target %s: %w", targetPath, err)
-	}
+
+	target, _, err := regularFile(targetPath)
 	result.TargetPath = target
-	info, err := os.Stat(target)
 	if err != nil {
-		return result, fmt.Errorf("store: stat quarantine target %s: %w", target, err)
-	}
-	if !info.Mode().IsRegular() {
-		return result, fmt.Errorf("store: quarantine target is not a regular file: %s", target)
+		return result, err
 	}
 	quarantinePath, err := nextQuarantinePath(target, time.Now().UTC())
 	if err != nil {
@@ -468,35 +340,25 @@ func quarantine(ctx context.Context, targetPath string, hooks quarantineHooks) (
 		hooks.rename = os.Rename
 	}
 
-	var bundle []string
-	for _, path := range []string{target, target + "-wal", target + "-shm"} {
-		if _, err := os.Lstat(path); err == nil {
-			bundle = append(bundle, path)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			os.Remove(quarantinePath)
-			return result, fmt.Errorf("store: inspect quarantine bundle member %s: %w", path, err)
-		}
+	bundle, err := bundlePaths(target, filepath.Dir(target))
+	if err != nil {
+		os.Remove(quarantinePath)
+		return result, err
 	}
-	moved := make([]string, 0, len(bundle))
-	for _, source := range bundle {
-		destination := filepath.Join(quarantinePath, filepath.Base(source))
-		if err := hooks.rename(source, destination); err != nil {
-			rollbackErr := rollbackQuarantineMoves(moved, quarantinePath, hooks.rename)
-			if rollbackErr != nil {
-				return result, fmt.Errorf("store: preserve quarantine bundle member %s: %v; rollback failed: %w", source, err, rollbackErr)
-			}
-			return result, fmt.Errorf("store: preserve quarantine bundle member %s: %w", source, err)
+	rollback := func(moved []string, cause error) (QuarantineResult, error) {
+		if err := rollbackQuarantineMoves(moved, quarantinePath, hooks.rename); err != nil {
+			return result, fmt.Errorf("%v. Bundle rollback failed: %w", cause, err)
 		}
-		moved = append(moved, source)
+		return result, cause
+	}
+	for i, source := range bundle {
+		if err := hooks.rename(source, filepath.Join(quarantinePath, filepath.Base(source))); err != nil {
+			return rollback(bundle[:i], fmt.Errorf("store: preserve quarantine bundle member %s: %w", source, err))
+		}
 	}
 	if err := syncDirectory(quarantinePath); err != nil {
-		rollbackErr := rollbackQuarantineMoves(bundle, quarantinePath, hooks.rename)
-		if rollbackErr != nil {
-			return result, fmt.Errorf("store: sync quarantine bundle: %v; rollback failed: %w", err, rollbackErr)
-		}
-		return result, fmt.Errorf("store: sync quarantine bundle: %w", err)
+		return rollback(bundle, fmt.Errorf("store: sync quarantine bundle: %w", err))
 	}
-
 	ledger, err := Open(target)
 	if err == nil {
 		err = ledger.Close()
@@ -509,11 +371,8 @@ func quarantine(ctx context.Context, targetPath string, hooks quarantineHooks) (
 	}
 	if err != nil {
 		removeBackupPartial(target)
-		rollbackErr := rollbackQuarantineMoves(bundle, quarantinePath, hooks.rename)
-		if rollbackErr != nil {
-			return result, fmt.Errorf("store: create fresh database after quarantine: %v; original bundle rollback failed: %w", err, rollbackErr)
-		}
-		return result, fmt.Errorf("store: create fresh database after quarantine: %w", err)
+
+		return rollback(bundle, fmt.Errorf("store: create fresh database after quarantine: %w", err))
 	}
 	if err := syncDirectory(filepath.Dir(target)); err != nil {
 		return result, fmt.Errorf("store: sync database directory after quarantine: %w", err)
@@ -523,20 +382,8 @@ func quarantine(ctx context.Context, targetPath string, hooks quarantineHooks) (
 }
 
 func nextQuarantinePath(target string, now time.Time) (string, error) {
-	directory := filepath.Join(filepath.Dir(target), "quarantine")
-	stem := strings.TrimSuffix(filepath.Base(target), filepath.Ext(target)) + "-" + now.UTC().Format("20060102T150405Z")
-	for sequence := 1; ; sequence++ {
-		name := stem
-		if sequence > 1 {
-			name = fmt.Sprintf("%s-%d", stem, sequence)
-		}
-		candidate := filepath.Join(directory, name)
-		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
-			return candidate, nil
-		} else if err != nil {
-			return "", fmt.Errorf("store: inspect quarantine path %s: %w", candidate, err)
-		}
-	}
+
+	return uniquePath(target, "quarantine", strings.TrimSuffix(filepath.Base(target), filepath.Ext(target)), "", now)
 }
 
 func rollbackQuarantineMoves(originals []string, quarantinePath string, rename func(string, string) error) error {
@@ -556,4 +403,16 @@ func rollbackQuarantineMoves(originals []string, quarantinePath string, rename f
 		return nil
 	}
 	return errors.New(strings.Join(rollbackErrors, "; "))
+}
+
+func bundlePaths(target, dir string) ([]string, error) {
+	var paths []string
+	for _, p := range []string{target, target + "-wal", target + "-shm"} {
+		if _, err := os.Lstat(filepath.Join(dir, filepath.Base(p))); err == nil {
+			paths = append(paths, p)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return paths, nil
 }
