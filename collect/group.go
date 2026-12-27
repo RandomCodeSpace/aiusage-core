@@ -8,26 +8,20 @@ import (
 	"github.com/RandomCodeSpace/aiusage-core/store"
 )
 
-// Limits of one group. They bound the memory that waits for a commit and the
-// work that a crash makes the next pass repeat.
 const (
 	groupMaxSources = 256
 	groupMaxRows    = 8192
 )
 
-// batchStore is the optional store method that commits many sources at once.
 type batchStore interface {
 	ApplyBatches(context.Context, []store.ObservationBatch) ([]store.BatchResult, error)
 }
 
-// groupSource keeps what the statistics need about one waiting source.
 type groupSource struct {
-	tool, path                          string
-	failed                              bool // the read reported an error
-	events, activity, contexts, changes int
+	tool, path string
+	failed     bool
 }
 
-// batchGroup collects the observations of several sources for one commit.
 type batchGroup struct {
 	store   batchStore
 	sources []groupSource
@@ -35,7 +29,6 @@ type batchGroup struct {
 	rows    int
 }
 
-// holds reports whether an observation of src waits for the commit.
 func (g *batchGroup) holds(src adapter.Source) bool {
 	for _, b := range g.batches {
 		if cp := b.Checkpoint; cp != nil && cp.Tool == src.Tool && cp.SourcePath == src.Path {
@@ -45,17 +38,14 @@ func (g *batchGroup) holds(src adapter.Source) bool {
 	return false
 }
 
-// add queues one source and commits the group when it is full. A single large
-// source can exceed the row limit, because a source is never divided.
-func (g *batchGroup) add(ctx context.Context, stats *CycleStats, tool, path string, obs adapter.Observation, b store.ObservationBatch, failed bool) {
+func (g *batchGroup) add(ctx context.Context, stats *CycleStats, source groupSource, b store.ObservationBatch) {
 	if emptyBatch(b) {
-		if failed {
+		if source.failed {
 			stats.SourcesFailed++
 		}
 		return
 	}
-	g.sources = append(g.sources, groupSource{tool: tool, path: path, failed: failed,
-		events: len(obs.Events), activity: len(obs.Activity), contexts: len(obs.TurnContexts), changes: len(obs.CodeChanges)})
+	g.sources = append(g.sources, source)
 	g.batches = append(g.batches, b)
 	g.rows += len(b.Events) + len(b.Activity) + len(b.TurnContexts) + len(b.CodeChanges)
 	if len(g.batches) >= groupMaxSources || g.rows >= groupMaxRows {
@@ -63,35 +53,37 @@ func (g *batchGroup) add(ctx context.Context, stats *CycleStats, tool, path stri
 	}
 }
 
-// flush commits the group and records the result of each source. Cancellation
-// does not stop it: the sources are read, and the commit is bounded.
 func (g *batchGroup) flush(ctx context.Context, stats *CycleStats) {
 	if len(g.batches) == 0 {
 		return
 	}
+	// Cancellation stops new reads. Commit sources already read in full.
 	results, err := g.store.ApplyBatches(context.WithoutCancel(ctx), g.batches)
 	for i, src := range g.sources {
-		var r store.BatchResult
-		if err != nil {
-			r.Err = err
-		} else {
+		r := store.BatchResult{Err: err}
+		if err == nil {
 			r = results[i]
 		}
-		stats.EventsSeen += src.events
-		stats.EventsInserted += r.Applied.Events
-		stats.ActivitySeen += src.activity
-		stats.ActivityInserted += r.Applied.Activity
-		stats.TurnContextsSeen += src.contexts
-		stats.TurnContextsInserted += r.Applied.TurnContexts
-		stats.CodeChangesUpdated += r.Applied.CodeChanges
-		if r.Err != nil {
-			stats.Errors = append(stats.Errors, fmt.Sprintf("insert events %s %s: %v", src.tool, src.path, r.Err))
-		}
-		progressed := r.Applied.Events > 0 || r.Applied.Activity > 0 || r.Applied.CodeChanges > 0 ||
-			(r.Err == nil && src.events+src.activity+src.changes > 0)
-		if (src.failed || r.Err != nil) && !progressed {
+		if !stats.record(src, g.batches[i], r) && (src.failed || r.Err != nil) {
 			stats.SourcesFailed++
 		}
 	}
-	g.sources, g.batches, g.rows = nil, nil, 0
+	clear(g.sources)
+	clear(g.batches)
+	g.sources, g.batches, g.rows = g.sources[:0], g.batches[:0], 0
+}
+
+func (s *CycleStats) record(src groupSource, b store.ObservationBatch, r store.BatchResult) bool {
+	s.EventsSeen += len(b.Events)
+	s.ActivitySeen += len(b.Activity)
+	s.TurnContextsSeen += len(b.TurnContexts)
+	s.EventsInserted += r.Applied.Events
+	s.ActivityInserted += r.Applied.Activity
+	s.TurnContextsInserted += r.Applied.TurnContexts
+	s.CodeChangesUpdated += r.Applied.CodeChanges
+	if r.Err != nil {
+		s.Errors = append(s.Errors, fmt.Sprintf("insert events %s %s: %v", src.tool, src.path, r.Err))
+	}
+	return r.Applied.Events > 0 || r.Applied.Activity > 0 || r.Applied.CodeChanges > 0 ||
+		(r.Err == nil && len(b.Events)+len(b.Activity)+len(b.CodeChanges) > 0)
 }

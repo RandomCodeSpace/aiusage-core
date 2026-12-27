@@ -40,147 +40,113 @@ func openUsageUpdateGuard(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// SyncUnpriced fills at most 512 NULL costs from one revision of the pricing
-// tables. Priced rows are never selected or overwritten. The persisted cursor
-// avoids rescanning old unknown models until the revision changes; later IDs
-// remain eligible. The bound covers candidates and writes, not SQLite's scan
-// through intervening priced rows. Raw and transient cache-TTL data are absent.
-// The callback must account for that absence; pricing.Engine.PriceStoredEvent
-// refuses costs that depend on the missing cache-lifetime split.
-//
-// This is a bounded historical update exception. The strict update trigger is
-// removed and restored inside the same write transaction as the guarded price
-// updates, derived rollup changes and cursor. Failure rolls all of them back.
+// SyncUnpriced prices up to 512 unstamped rows per pass and saves a revision cursor.
+// The callback receives stored fields only, without raw data or transient cache TTLs.
 func (l *Ledger) SyncUnpriced(ctx context.Context, revision string,
 	price func(model.UsageEvent) (int64, string, bool)) (int, error) {
 	if revision == "" || price == nil {
 		return 0, nil
 	}
-	tx, err := l.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("store: begin price sync: %w", err)
+	l.mu.Lock()
+	var v0 int64
+	var cacheOK bool
+	if err := l.refresh(ctx); err == nil {
+		if l.cache.syncedRevision == revision {
+			l.mu.Unlock()
+			return 0, nil
+		}
+		v0, cacheOK = l.cache.last, true
 	}
-	defer tx.Rollback()
+	l.mu.Unlock()
+	unchanged := false
+	n, err := transact(ctx, l.db, func(tx *batchTx) (int, error) {
+		var oldRevision, cursorValue, mark string
+		var maxID int64
+		if err := tx.QueryRowContext(ctx, `SELECT
+ COALESCE((SELECT value FROM schema_meta WHERE key=?),''),
+ COALESCE((SELECT value FROM schema_meta WHERE key=?),'0'),
+ COALESCE((SELECT value FROM schema_meta WHERE key=?),''),
+ (SELECT COALESCE(MAX(id),0) FROM usage_events)`,
+			priceSyncRevisionKey, priceSyncCursorKey, rollupWatermarkKey).Scan(&oldRevision, &cursorValue, &mark, &maxID); err != nil {
+			return 0, fmt.Errorf("store: read price sync state: %w", err)
+		}
+		var cursor int64
+		if oldRevision == revision {
+			var err error
+			cursor, err = strconv.ParseInt(cursorValue, 10, 64)
+			if err != nil || cursor < 0 {
+				return 0, fmt.Errorf("store: invalid price sync cursor %q", cursorValue)
+			}
+		}
+		if oldRevision == revision && cursor == maxID {
+			unchanged = true
+			return 0, nil
+		}
+		if cursor > maxID {
+			cursor = 0
+		}
 
-	var oldRevision, cursorValue string
-	if err := tx.QueryRowContext(ctx, `SELECT
-		COALESCE((SELECT value FROM schema_meta WHERE key=?),''),
-		COALESCE((SELECT value FROM schema_meta WHERE key=?),'0')`,
-		priceSyncRevisionKey, priceSyncCursorKey).Scan(&oldRevision, &cursorValue); err != nil {
-		return 0, fmt.Errorf("store: read price sync state: %w", err)
-	}
-	var cursor int64
-	if oldRevision == revision {
-		cursor, err = strconv.ParseInt(cursorValue, 10, 64)
-		if err != nil || cursor < 0 {
-			return 0, fmt.Errorf("store: invalid price sync cursor %q", cursorValue)
+		events, err := readEvents(ctx, tx, `SELECT `+eventColumnsNoRaw+` FROM usage_events
+ WHERE cost_micro_usd IS NULL AND id>? AND id<=? ORDER BY id LIMIT ?`, []any{cursor, maxID, priceSyncBatchSize}, false, 0)
+		if err != nil {
+			return 0, fmt.Errorf("store: read unpriced batch: %w", err)
 		}
-	}
-	var maxID int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM usage_events`).Scan(&maxID); err != nil {
-		return 0, fmt.Errorf("store: read price sync high-water: %w", err)
-	}
-	if oldRevision == revision && cursor == maxID {
-		return 0, nil
-	}
-	if cursor > maxID {
-		cursor = 0
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+eventColumnsNoRaw+`
-		FROM usage_events WHERE cost_micro_usd IS NULL AND id>? AND id<=?
-		ORDER BY id LIMIT ?`, cursor, maxID, priceSyncBatchSize)
-	if err != nil {
-		return 0, fmt.Errorf("store: query unpriced batch: %w", err)
-	}
-	var events []model.UsageEvent
-	for rows.Next() {
-		e, scanErr := scanUsageEvent(rows, false)
-		if scanErr != nil {
-			rows.Close()
-			return 0, fmt.Errorf("store: scan unpriced event: %w", scanErr)
+		if len(events) == priceSyncBatchSize {
+			cursor = events[len(events)-1].ID
+		} else {
+			cursor = maxID
 		}
-		events = append(events, e)
-	}
-	readErr := rows.Err()
-	closeErr := rows.Close()
-	if readErr != nil {
-		return 0, fmt.Errorf("store: read unpriced batch: %w", readErr)
-	}
-	if closeErr != nil {
-		return 0, fmt.Errorf("store: close unpriced batch: %w", closeErr)
-	}
-	if len(events) == priceSyncBatchSize {
-		cursor = events[len(events)-1].ID
-	} else {
-		cursor = maxID
-	}
 
-	var roll rollupDelta
-	var priced []model.UsageEvent
-	for _, e := range events {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		cost, source, ok := price(e)
-		if !ok || cost < 0 || (cost == 0 && !strings.HasSuffix(source, "+free")) || model.PriceProvenance(source) != model.CostComputed {
-			continue
-		}
-		roll.adjust(e, e.ID, -1)
-		e.SetCost(cost, source)
-		roll.add(e, e.ID)
-		priced = append(priced, e)
-	}
-	if len(priced) > 0 {
-		var mark string
-		if err := tx.QueryRowContext(ctx, `SELECT value FROM schema_meta WHERE key=?`, rollupWatermarkKey).Scan(&mark); err != nil {
-			return 0, fmt.Errorf("store: read price sync rollup watermark: %w", err)
-		}
-		if mark != strconv.FormatInt(maxID, 10) {
-			return 0, fmt.Errorf("store: price sync requires a current usage rollup")
-		}
-		if err := checkPriceSyncRollup(ctx, tx, &roll); err != nil {
-			return 0, err
-		}
-		if err := openUsageUpdateGuard(ctx, tx); err != nil {
-			return 0, err
-		}
-		for _, e := range priced {
-			result, err := tx.ExecContext(ctx, `UPDATE usage_events SET cost_micro_usd=?, price_source=?
-				WHERE id=? AND cost_micro_usd IS NULL`, *e.CostMicroUSD, e.PriceSource, e.ID)
-			if err != nil {
-				return 0, fmt.Errorf("store: fill unpriced event: %w", err)
+		var roll rollupDelta
+		priced := events[:0]
+		for _, e := range events {
+			if err := ctx.Err(); err != nil {
+				return 0, err
 			}
-			n, err := result.RowsAffected()
-			if err != nil {
-				return 0, fmt.Errorf("store: count price sync update: %w", err)
+			cost, source, ok := price(e)
+			if !ok || cost < 0 || (cost == 0 && !strings.HasSuffix(source, "+free")) || model.PriceProvenance(source) != model.CostComputed {
+				continue
 			}
-			if n != 1 {
-				return 0, fmt.Errorf("store: unpriced event changed during price sync")
+			roll.adjust(e, e.ID, -1)
+			e.SetCost(cost, source)
+			roll.add(e, e.ID)
+			priced = append(priced, e)
+		}
+		if len(priced) > 0 {
+			if mark != strconv.FormatInt(maxID, 10) {
+				return 0, fmt.Errorf("store: price sync requires a current usage rollup")
 			}
-		}
-		if err := roll.apply(ctx, tx); err != nil {
-			return 0, err
-		}
-		for k, c := range roll.cells {
-			if c.events < 0 {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM usage_rollup WHERE `+priceSyncRollupKeySQL+` AND events=0`, priceSyncRollupArgs(k)...); err != nil {
-					return 0, fmt.Errorf("store: remove emptied unpriced rollup cell: %w", err)
+			if err := checkPriceSyncRollup(ctx, tx.Tx, &roll); err != nil {
+				return 0, err
+			}
+			if err := openUsageUpdateGuard(ctx, tx.Tx); err != nil {
+				return 0, err
+			}
+			for _, e := range priced {
+				if err := updateUsage(ctx, tx, `UPDATE usage_events SET cost_micro_usd=?,price_source=?
+ WHERE id=? AND cost_micro_usd IS NULL`, *e.CostMicroUSD, e.PriceSource, e.ID); err != nil {
+					return 0, err
 				}
 			}
+			if err := finishUsageUpdate(ctx, tx, &roll); err != nil {
+				return 0, err
+			}
 		}
-		if _, err := tx.ExecContext(ctx, usageNoUpdateSQL); err != nil {
-			return 0, fmt.Errorf("store: restore price sync update guard: %w", err)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_meta(key,value) VALUES(?,?),(?,?)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_meta(key,value) VALUES(?,?),(?,?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-		priceSyncRevisionKey, revision, priceSyncCursorKey, strconv.FormatInt(cursor, 10)); err != nil {
-		return 0, fmt.Errorf("store: save price sync state: %w", err)
+			priceSyncRevisionKey, revision, priceSyncCursorKey, strconv.FormatInt(cursor, 10)); err != nil {
+			return 0, fmt.Errorf("store: save price sync state: %w", err)
+		}
+		return len(priced), nil
+	})
+	if err == nil && unchanged && cacheOK {
+		l.mu.Lock()
+		if l.refresh(ctx) == nil && l.cache.last == v0 {
+			l.cache.syncedRevision = revision
+		}
+		l.mu.Unlock()
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("store: commit price sync: %w", err)
-	}
-	return len(priced), nil
+	return n, err
 }
 
 const priceSyncRollupKeySQL = `bucket_start_unix=? AND tool=? AND model=? AND project=?
@@ -220,4 +186,37 @@ func checkPriceSyncRollup(ctx context.Context, tx *sql.Tx, roll *rollupDelta) er
 		}
 	}
 	return nil
+}
+
+func updateUsage(ctx context.Context, tx *batchTx, q string, args ...any) error {
+	result, err := tx.ExecContext(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("store: usage changed during historical update")
+	}
+	return nil
+}
+
+func finishUsageUpdate(ctx context.Context, tx *batchTx, d *rollupDelta) error {
+	if d.empty() {
+		return nil
+	}
+	if err := d.apply(ctx, tx); err != nil {
+		return err
+	}
+	for k, c := range d.cells {
+		if c.events < 0 {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM usage_rollup WHERE `+priceSyncRollupKeySQL+` AND events=0`, priceSyncRollupArgs(k)...); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Tx.ExecContext(ctx, usageNoUpdateSQL)
+	return err
 }

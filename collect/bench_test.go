@@ -3,6 +3,7 @@ package collect
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/RandomCodeSpace/aiusage-core/adapter"
 	"github.com/RandomCodeSpace/aiusage-core/model"
+	"github.com/RandomCodeSpace/aiusage-core/pricing"
+	"github.com/RandomCodeSpace/aiusage-core/store"
 )
 
 // BenchmarkRunCycle measures one steady-state collection cycle over a small
@@ -107,4 +110,56 @@ func BenchmarkRunCycleUnchangedSources(b *testing.B) {
 				s.EventsSeen, s.Snapshots, s.EventsInserted)
 		}
 	}
+}
+
+func BenchmarkRunOnceMultiAdapterWithPricing(b *testing.B) {
+	fx := setupIncrementalFixture(b)
+	var codexPad, ccPad strings.Builder
+	total := int64(1750)
+	for i := 0; i < 500; i++ {
+		total += 100
+		fmt.Fprintf(&codexPad,
+			`{"type":"event_msg","timestamp":"2026-05-29T11:%02d:%02dZ","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":%d,"output_tokens":%d,"total_tokens":%d}}}}`+"\n",
+			i/60, i%60, total-20*int64(i), 20*int64(i), total)
+		fmt.Fprintf(&ccPad,
+			`{"timestamp":"2026-05-29T11:%02d:%02dZ","sessionId":"s","requestId":"r-pad-%d","message":{"id":"m-pad-%d","model":"claude-sonnet-4-6","usage":{"input_tokens":400,"output_tokens":100,"cache_read_input_tokens":1200}}}`+"\n",
+			i/60, i%60, i, i)
+	}
+	appendLines(b, fx.codexSession, codexPad.String())
+	appendLines(b, fx.ccTranscript, ccPad.String())
+
+	ctx := context.Background()
+	b.Run("cold_with_pricing_new", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			dbPath := filepath.Join(b.TempDir(), "cold.db")
+			b.StartTimer()
+			pr := pricing.New(pricing.Options{})
+			st, err := store.Open(dbPath)
+			if err != nil {
+				b.Fatal(err)
+			}
+			s, err := RunOnce(ctx, fx.reg, st, fx.dc, WithPricer(pr))
+			st.Close()
+			if err != nil || len(s.Errors) > 0 || s.EventsInserted < 1000 {
+				b.Fatalf("cold RunOnce: err=%v errors=%v inserted=%d", err, s.Errors, s.EventsInserted)
+			}
+		}
+	})
+
+	b.Run("warm_unchanged_with_pricer", func(b *testing.B) {
+		pr := pricing.New(pricing.Options{})
+		if s, err := RunOnce(ctx, fx.reg, fx.st, fx.dc, WithPricer(pr)); err != nil || len(s.Errors) > 0 {
+			b.Fatalf("warm-up: err=%v errors=%v", err, s.Errors)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			s, err := RunOnce(ctx, fx.reg, fx.st, fx.dc, WithPricer(pr))
+			if err != nil || len(s.Errors) > 0 || s.EventsInserted != 0 {
+				b.Fatalf("warm RunOnce: err=%v errors=%v inserted=%d", err, s.Errors, s.EventsInserted)
+			}
+		}
+	})
 }
